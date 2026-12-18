@@ -1,0 +1,10 @@
+BilledCost,BillingCurrency,ChargeCategory,ChargePeriodStart,ContractedCost,ContractedUnitPrice,InvoiceIssuerName,ListCost,PricingQuantity,ServiceName,x_AgentRule,x_TransactionType
+0.058648,USD,Usage,2026-11-15T10:00:00Z,0.058648,0.00292353,Google Cloud,0.06,20.06066639,Compute Engine,R1,
+90,USD,Usage,2026-11-15T10:00:00Z,90,1.00,Google Cloud,100,100,Compute Engine,R1,
+10,USD,Usage,2026-01-01T08:00:00Z,10,1.00,Google Cloud,10,10,Compute Engine,R1,
+-10,USD,Usage,2026-01-01T08:00:00Z,-10,1.00,Google Cloud,-10,-10,Compute Engine,R1,
+5,USD,Usage,2026-01-01T08:00:00Z,5,0.50,Google Cloud,0,10,Compute Engine,R1c,
+12,USD,Tax,2026-11-01T00:00:00Z,12,,Google Cloud,12,,,R2,
+-0.01,USD,Adjustment,2026-11-01T00:00:00Z,-0.01,,Google Cloud,-0.01,,,R2,
+1.50,USD,Usage,2026-11-15T10:00:00.250Z,1.50,,,1.50,1,Maps API,R1,THIRD_PARTY_AGENCY
+100,USD,Usage,2026-11-15T10:00:00Z,100,1.00,Google Cloud,100,100,Compute Engine,R1,
