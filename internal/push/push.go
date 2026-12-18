@@ -19,6 +19,7 @@ import (
 
 	"github.com/pulsusiq/costql-agent/internal/focus"
 	"github.com/pulsusiq/costql-agent/internal/manifest"
+	"github.com/pulsusiq/costql-agent/internal/obs"
 	"github.com/pulsusiq/costql-agent/internal/parquet"
 )
 
@@ -78,9 +79,11 @@ type Config struct {
 
 // Client pushes deliveries to one PulsusDB tenant.
 type Client struct {
-	cfg  Config
-	http *http.Client
-	log  *slog.Logger
+	cfg     Config
+	dest    Destination
+	destErr error
+	http    *http.Client
+	log     *slog.Logger
 }
 
 func orDefault(d *time.Duration, def time.Duration) {
@@ -113,7 +116,8 @@ func NewClient(cfg Config) *Client {
 	}
 	// A redirect is an answer like any other, classified by do: never followed.
 	noRedirect := func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	return &Client{cfg: cfg, http: &http.Client{Transport: tr, CheckRedirect: noRedirect}, log: cfg.Log}
+	dest, err := ParseDestination(cfg.URL)
+	return &Client{cfg: cfg, dest: dest, destErr: err, http: &http.Client{Transport: tr, CheckRedirect: noRedirect}, log: cfg.Log}
 }
 
 // Timeouts are the client's connect, header and body timeouts.
@@ -214,6 +218,22 @@ func (c *Client) do(ctx context.Context, r request) (answer, error) {
 	}
 }
 
+// localBody is a request body read from a local file; it keeps the file's read error apart from the network's.
+type localBody struct {
+	r   io.ReadCloser
+	err error
+}
+
+func (b *localBody) Read(p []byte) (int, error) {
+	n, err := b.r.Read(p)
+	if err != nil && err != io.EOF {
+		b.err = err
+	}
+	return n, err
+}
+
+func (b *localBody) Close() error { return b.r.Close() }
+
 // idleReader cancels a request when no byte of its answer arrives for a while.
 type idleReader struct {
 	r io.Reader
@@ -234,14 +254,23 @@ func (i *idleReader) Read(p []byte) (int, error) {
 func (c *Client) try(ctx context.Context, r request, lost bool) (a answer, acted, answered bool, err error) {
 	rctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	var body io.ReadCloser
+	if c.destErr != nil {
+		return answer{}, false, false, local(c.destErr)
+	}
+	var body *localBody
 	var n int64
 	if r.body != nil {
-		if body, n, err = r.body(); err != nil {
+		rc, size, err := r.body()
+		if err != nil {
 			return answer{}, false, false, local(err)
 		}
+		body, n = &localBody{r: rc}, size
 	}
-	req, err := http.NewRequestWithContext(rctx, r.method, c.cfg.URL+r.path, body)
+	var rb io.Reader
+	if body != nil {
+		rb = body
+	}
+	req, err := http.NewRequestWithContext(rctx, r.method, c.dest.URL(r.path), rb)
 	if err != nil {
 		if body != nil {
 			body.Close()
@@ -262,6 +291,12 @@ func (c *Client) try(ctx context.Context, r request, lost bool) (a answer, acted
 		req.Header.Set(h[0], h[1])
 	}
 	resp, err := c.http.Do(req)
+	if body != nil && body.err != nil {
+		if resp != nil {
+			resp.Body.Close()
+		}
+		return answer{}, false, false, local(body.err) // the request's own file failed, not the network
+	}
 	if err != nil {
 		return answer{}, false, false, nil
 	}
@@ -321,7 +356,7 @@ func (p *pushRun) retryable() Outcome { return Outcome{Kind: Retryable, ImportID
 // outcome for a local error, else retryable.
 func (p *pushRun) ended(err error) Outcome {
 	if isLocal(err) {
-		p.c.log.Error("local", "import_id", p.importID, "error", err.Error())
+		p.c.log.Error(obs.Input, "import_id", p.importID, "error", err.Error())
 		return Outcome{Kind: Error, ImportID: p.importID}
 	}
 	return p.retryable()
@@ -362,11 +397,7 @@ func (p *pushRun) judge(im importView) (next, Outcome) {
 		}
 		return toEnd, Outcome{Kind: kind, ImportID: p.importID, State: im.State}
 	case im.State == "validated" && p.d.ValidateOnly:
-		totals := im.ControlTotals
-		if totals == nil {
-			totals = map[string]Totals{}
-		}
-		return toEnd, Outcome{Kind: Validated, ImportID: p.importID, State: im.State, ControlTotals: totals}
+		return toEnd, Outcome{Kind: Validated, ImportID: p.importID, State: im.State, ControlTotals: im.ControlTotals}
 	case im.State == "failed" && im.ReplayEligible:
 		return toReplay, Outcome{}
 	case im.State == "failed" || im.State == "quarantined":
@@ -380,7 +411,7 @@ func (p *pushRun) run(ctx context.Context) Outcome {
 	c, d := p.c, p.d
 	if !d.ValidateOnly {
 		v := strconv.FormatUint(d.Manifest.MappingVersion, 10)
-		a, err := c.do(ctx, request{method: http.MethodPut, path: "/api/v1/cost/sources/" + d.Source + "/manifests/" + v,
+		a, err := c.do(ctx, request{method: http.MethodPut, path: "/api/v1/cost/sources/" + segment(d.Source) + "/manifests/" + v,
 			body: bytesBody(d.Manifest.Bytes), acted: []int{200, 201, 409}})
 		if err != nil {
 			return p.ended(err)
@@ -395,7 +426,7 @@ func (p *pushRun) run(ctx context.Context) Outcome {
 		if err != nil {
 			return p.ended(local(err))
 		}
-		a, err := c.do(ctx, request{method: http.MethodPost, path: "/api/v1/cost/sources/" + d.Source + "/imports",
+		a, err := c.do(ctx, request{method: http.MethodPost, path: "/api/v1/cost/sources/" + segment(d.Source) + "/imports",
 			body: bytesBody(body), header: [][2]string{{"Content-Type", "application/json"}},
 			acted: []int{200, 201, 409}, decode: true, held: p.held, heldFS: d.Parts.FS})
 		if err != nil {
@@ -418,7 +449,7 @@ func (p *pushRun) run(ctx context.Context) Outcome {
 		if o, stop := p.receive(ctx, im); stop {
 			return o
 		}
-		cm, err := c.do(ctx, request{method: http.MethodPost, path: "/api/v1/cost/imports/" + p.importID + "/commit", acted: []int{202, 409}})
+		cm, err := c.do(ctx, request{method: http.MethodPost, path: "/api/v1/cost/imports/" + segment(p.importID) + "/commit", acted: []int{202, 409}})
 		if err != nil {
 			return p.ended(err)
 		}
@@ -453,7 +484,7 @@ func (p *pushRun) receive(ctx context.Context, im importView) (Outcome, bool) {
 		if err != nil {
 			return local(err)
 		}
-		a, err := c.do(ctx, request{method: http.MethodPut, path: "/api/v1/cost/imports/" + p.importID + "/parts/" + strconv.FormatUint(n, 10),
+		a, err := c.do(ctx, request{method: http.MethodPut, path: "/api/v1/cost/imports/" + segment(p.importID) + "/parts/" + strconv.FormatUint(n, 10),
 			body: func() (io.ReadCloser, int64, error) {
 				f, err := d.Parts.Open(int(n))
 				return f, part.Size, err
@@ -481,36 +512,32 @@ func (p *pushRun) receive(ctx context.Context, im importView) (Outcome, bool) {
 
 var errStop = errors.New("stop")
 
-// poll is step 4: a GET at 0, PollEvery, 2 PollEvery … from its start, up to
-// and including poll_timeout, replaying a replay-eligible failure.
+// poll is step 4: a GET now, and each later one PollEvery after the previous
+// answer, a GET's or a replay's (A14, A15), while the deadline poll_timeout
+// from its start has not passed; a replay-eligible failure is replayed.
 func (p *pushRun) poll(ctx context.Context, replayFirst bool) Outcome {
 	c := p.c
 	clock := c.cfg.Clock
-	start := clock.Now()
-	deadline := start.Add(c.cfg.PollTimeout)
+	deadline := clock.Now().Add(c.cfg.PollTimeout)
 	pctx, cancel := clock.WithDeadline(ctx, deadline)
 	defer cancel()
 	sendReplay := func() error {
-		a, err := c.do(pctx, request{method: http.MethodPost, path: "/api/v1/cost/imports/" + p.importID + "/replay", acted: []int{202}, actedAfter: []int{409}})
+		a, err := c.do(pctx, request{method: http.MethodPost, path: "/api/v1/cost/imports/" + segment(p.importID) + "/replay", acted: []int{202}, actedAfter: []int{409}})
 		if err == nil {
 			c.log.Info("replay", "import_id", p.importID, "status", a.status)
 		}
 		return err
 	}
-	k := 0
 	if replayFirst {
 		if err := sendReplay(); err != nil {
 			return p.ended(err)
 		}
-		k = 1
-	}
-	for ; ; k++ {
-		if d := start.Add(time.Duration(k) * PollEvery).Sub(clock.Now()); d > 0 {
-			if clock.Sleep(pctx, d) != nil {
-				return p.retryable()
-			}
+		if clock.Sleep(pctx, PollEvery) != nil {
+			return p.retryable()
 		}
-		a, err := c.do(pctx, request{method: http.MethodGet, path: "/api/v1/cost/imports/" + p.importID, acted: []int{200}, decode: true, importID: p.importID})
+	}
+	for {
+		a, err := c.do(pctx, request{method: http.MethodGet, path: "/api/v1/cost/imports/" + segment(p.importID), acted: []int{200}, decode: true, importID: p.importID})
 		if err != nil {
 			return p.ended(err)
 		}
@@ -530,6 +557,9 @@ func (p *pushRun) poll(ctx context.Context, replayFirst bool) Outcome {
 			if err := sendReplay(); err != nil {
 				return p.ended(err)
 			}
+		}
+		if clock.Sleep(pctx, PollEvery) != nil {
+			return p.retryable()
 		}
 	}
 }

@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -87,8 +86,11 @@ func Load(path string) (*Config, error) {
 		return nil, fmt.Errorf("%s: pulsusdb.url is required", path)
 	case c.PulsusDB.Tenant == "":
 		return nil, fmt.Errorf("%s: pulsusdb.tenant is required", path)
-	case !destination(c.PulsusDB.URL):
-		return nil, fmt.Errorf("%s: pulsusdb.url is not an http or https URL with a host", path)
+	}
+	if _, err := push.ParseDestination(c.PulsusDB.URL); err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	switch {
 	case c.MaxRowsPerPart == 0:
 		return nil, fmt.Errorf("%s: max_rows_per_part must be at least 1", path)
 	}
@@ -106,12 +108,6 @@ func Load(path string) (*Config, error) {
 		c.PulsusDB.Password = strings.TrimSuffix(string(pw), "\n")
 	}
 	return c, nil
-}
-
-// destination is a URL a request can be sent to.
-func destination(s string) bool {
-	u, err := url.Parse(s)
-	return err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != "" && u.RawQuery == "" && u.Fragment == ""
 }
 
 func or[T any](p *T, def T) T {

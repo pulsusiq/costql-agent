@@ -63,7 +63,7 @@ func run(ctx context.Context, args []string, e env) int {
 	var o push.Outcome
 	if len(args) == 0 || args[0] != "push" {
 		fmt.Fprintln(e.stderr, "usage: costql-agent push --config <file> --source <id> --manifest <file> --scope <keys> --sequence <numbers> [--validate-only] <file>.csv")
-		o = push.Outcome{Kind: push.Error}
+		o = inputError(log, errors.New("no command: push is the only one"))
 	} else {
 		o = pushFile(ctx, args[1:], e, log)
 	}
@@ -76,9 +76,9 @@ func run(ctx context.Context, args []string, e env) int {
 func inputError(log *slog.Logger, err error) push.Outcome {
 	var ce *focus.CellError
 	if errors.As(err, &ce) {
-		log.Error("input", "row_ordinal", ce.Row, "column", ce.Column, "error", ce.Err.Error())
+		log.Error(obs.Input, "row_ordinal", ce.Row, "column", ce.Column, "error", ce.Err.Error())
 	} else {
-		log.Error("input", "error", err.Error())
+		log.Error(obs.Input, "error", err.Error())
 	}
 	return push.Outcome{Kind: push.Error}
 }
