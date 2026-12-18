@@ -28,12 +28,14 @@ func TestLoad(t *testing.T) {
 		t.Errorf("reordered, 1.0: %v %d %s", err, m.MappingVersion, m.SHA256)
 	}
 	for name, body := range map[string]string{
-		"missing.json":   `{"focus_version":"1.5"}`,
-		"negative.json":  `{"mapping_version":-1}`,
-		"fraction.json":  `{"mapping_version":1.5}`,
-		"string.json":    `{"mapping_version":"1"}`,
-		"notjson.json":   `{"mapping_version":1`,
-		"notobject.json": `[1]`,
+		"missing.json":    `{"focus_version":"1.5"}`,
+		"negative.json":   `{"mapping_version":-1}`,
+		"fraction.json":   `{"mapping_version":1.5}`,
+		"string.json":     `{"mapping_version":"1"}`,
+		"notjson.json":    `{"mapping_version":1`,
+		"notobject.json":  `[1]`,
+		"outofrange.json": `{"mapping_version":1,"a":1e400}`,
+		"duplicate.json":  `{"mapping_version":1,"a":1,"a":2}`,
 	} {
 		if _, err := Load(file(name, body)); err == nil {
 			t.Errorf("%s accepted", name)

@@ -358,6 +358,13 @@ func (f *failFS) MkdirAll(p string, m os.FileMode) error {
 	return f.FS.MkdirAll(p, m)
 }
 
+func (f *failFS) RemoveAll(p string) error {
+	if f.op == "removeall" {
+		return errors.New("removeall refused")
+	}
+	return f.FS.RemoveAll(p)
+}
+
 func (f *failFS) MkdirTemp(d, p string) (string, error) {
 	if f.op == "mkdirtemp" {
 		return "", errors.New("mkdirtemp refused")
@@ -408,6 +415,14 @@ func TestSpoolError(t *testing.T) {
 			f.spoolEmpty(op)
 		})
 	}
+	t.Run("removeall: the outcome stands", func(t *testing.T) {
+		f := newFixture(t)
+		e := f.env(nil, nil)
+		e.fs = &failFS{FS: parquet.OS, op: "removeall"}
+		if r := f.run(context.Background(), e, f.args(push5)); r.code != 0 || !strings.HasPrefix(r.stdout, `{"outcome":"published"`) {
+			t.Errorf("exit %d stdout %s", r.code, r.stdout)
+		}
+	})
 }
 
 // countingReader cancels its context as it yields row at.

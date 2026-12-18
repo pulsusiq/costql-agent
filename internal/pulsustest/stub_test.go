@@ -694,6 +694,14 @@ func TestUnsequenced(t *testing.T) {
 	if act := s.active("gcp-main", "CostAndUsage"); act.ImportID != b || !act.Unsequenced {
 		t.Errorf("active %+v", act)
 	}
+	for _, c := range []struct {
+		a, b []uint64
+		want int
+	}{{[]uint64{1, 5}, []uint64{1, 4, 9}, 1}, {[]uint64{1, 3}, []uint64{1, 4, 9}, -1}, {[]uint64{1, 4}, []uint64{1, 4, 9}, -1}, {[]uint64{1, 4, 9}, []uint64{1, 4}, 1}, {nil, nil, 0}} {
+		if got := cmpSeq(c.a, c.b); got != c.want {
+			t.Errorf("cmpSeq(%v, %v) = %d, want %d", c.a, c.b, got, c.want)
+		}
+	}
 	s.manifest("gcp-main", 2, m2)
 	if _, c := s.send("gcp-main", create("u3", "CostAndUsage", "[2,1,1]", 2, fx5, 1, ""), parts(t, fx5, 1000000), true); s.state(c) != "published" {
 		t.Errorf("a sequenced delivery after unsequenced ones: %s", s.state(c))

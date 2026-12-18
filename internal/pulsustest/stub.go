@@ -92,9 +92,10 @@ type Request struct {
 
 // Knobs drive what the stub does not decide itself.
 type Knobs struct {
-	Failures     []Failure // import-check failures reported at step 3
-	LoadFailures int       // replay-eligible failures before a load succeeds
-	HoldAt       string    // staged, validated, loaded or ready: an import stops there until cleared
+	Failures     []Failure   // import-check failures reported at step 3
+	LoadFailures int         // replay-eligible failures before a load succeeds
+	HoldAt       string      // staged, validated, loaded or ready: an import stops there until cleared
+	Release      func() bool // when set, HoldAt holds only while it answers false: a publication at a given time
 	Inject       []Inject
 	Drop         []int // request ordinals acted on and left unanswered, the connection closed
 	Corrupt      int   // part n's first receipt has one byte flipped before the checksum
@@ -828,6 +829,9 @@ func (s *Server) replay(im *imp) answer {
 // advance runs the import from its state to an end state or the held one.
 func (s *Server) advance(im *imp) {
 	hold := s.knobs.HoldAt
+	if s.knobs.Release != nil && s.knobs.Release() {
+		hold = ""
+	}
 	for {
 		switch im.state {
 		case "staged":

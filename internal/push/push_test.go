@@ -574,6 +574,7 @@ func TestClassification(t *testing.T) {
 		knobs func(e *env) pulsustest.Knobs
 		mod   func(*Config)
 		vo    bool
+		noID  bool     // the outcome knows no import: its line's import_id is null (failed) or absent (retryable)
 		want  []string // the run's requests
 		kind  Kind
 	}
@@ -608,7 +609,7 @@ func TestClassification(t *testing.T) {
 	rows = append(rows,
 		row{name: "A1 manifest 201", want: full, kind: Published},
 		row{name: "A1 manifest 200", pre: func(e *env, _ *Delivery) { e.registerRaw(e.m1) }, want: published("imp-1", 200), kind: Published},
-		row{name: "A2 manifest 409", pre: func(e *env, _ *Delivery) { e.registerRaw(m2(e.t)) }, want: []string{L("PUT", man(1), 409)}, kind: Failed},
+		row{name: "A2 manifest 409", pre: func(e *env, _ *Delivery) { e.registerRaw(m2(e.t)) }, want: []string{L("PUT", man(1), 409)}, kind: Failed, noID: true},
 		row{name: "A3 create 201 receiving", want: full, kind: Published},
 		row{name: "A4 create 200 receiving", pre: func(e *env, d *Delivery) {
 			e.registerRaw(e.m1)
@@ -650,7 +651,7 @@ func TestClassification(t *testing.T) {
 			e.registerRaw(e.m1)
 			other := e.delivery("../../testdata/v122.csv", 2, seqD02, e.m1)
 			e.rawUpload(other, idD02, 1, seqD02, false)
-		}, want: []string{L("PUT", man(1), 200), L("POST", creates, 409)}, kind: Failed},
+		}, want: []string{L("PUT", man(1), 200), L("POST", creates, 409)}, kind: Failed, noID: true},
 		row{name: "A10 part 200", want: full, kind: Published},
 		row{name: "A11 part 409", knobs: func(*env) pulsustest.Knobs {
 			return pulsustest.Knobs{Inject: []pulsustest.Inject{{Match: pulsustest.Match{Method: "PUT", Path: part("imp-1", 2)}, Status: 409}}}
@@ -694,12 +695,12 @@ func TestClassification(t *testing.T) {
 	for _, st := range []int{400, 401, 404, 405, 500, 503, 0} {
 		rows = append(rows, row{name: fmt.Sprintf("A20 create %d", st), knobs: func(*env) pulsustest.Knobs {
 			return pulsustest.Knobs{Inject: []pulsustest.Inject{{Match: pulsustest.Match{Method: "POST", Path: creates}, Status: st}}}
-		}, want: append([]string{L("PUT", man(1), 201)}, slices.Repeat([]string{L("POST", creates, st)}, 5)...), kind: Retryable})
+		}, want: append([]string{L("PUT", man(1), 201)}, slices.Repeat([]string{L("POST", creates, st)}, 5)...), kind: Retryable, noID: true})
 	}
 	rows = append(rows, row{name: "A20 create header timeout", mod: func(c *Config) { c.HeaderTimeout = 20 * time.Millisecond },
 		knobs: func(*env) pulsustest.Knobs {
 			return pulsustest.Knobs{Delay: []pulsustest.Delay{{Match: pulsustest.Match{Method: "POST", Path: creates}, D: 200 * time.Millisecond}}}
-		}, want: []string{L("PUT", man(1), 201), L("POST", creates, 201), L("POST", creates, 200), L("POST", creates, 200), L("POST", creates, 200), L("POST", creates, 200)}, kind: Retryable})
+		}, want: []string{L("PUT", man(1), 201), L("POST", creates, 201), L("POST", creates, 200), L("POST", creates, 200), L("POST", creates, 200), L("POST", creates, 200)}, kind: Retryable, noID: true})
 	_ = rawStore
 	for _, r := range rows {
 		t.Run(r.name, func(t *testing.T) {
@@ -722,7 +723,7 @@ func TestClassification(t *testing.T) {
 			code := map[Kind]int{Published: 0, Unchanged: 0, Validated: 0, Failed: 1, Retryable: 2}[r.kind]
 			wantOutcome(t, o, r.kind, code)
 			eq(t, "requests", log, r.want)
-			wantKeys(t, o)
+			wantKeys(t, o, r.noID)
 		})
 	}
 }
@@ -741,31 +742,38 @@ func lineKeys(t *testing.T, line []byte) []string {
 	return keys
 }
 
-// wantKeys pins Table C: every key of a kind, in every line of that kind.
-func wantKeys(t *testing.T, o Outcome) {
+// wantKeys pins Table C: every key of a kind, in every line of that kind, and
+// an unknown import as null (failed) or absent (retryable), never "".
+func wantKeys(t *testing.T, o Outcome, noID bool) {
 	t.Helper()
 	want := map[Kind]string{
 		Published: "outcome import_id state", Unchanged: "outcome import_id state",
 		Validated: "outcome import_id state control_totals",
 		Failed:    "outcome import_id state reason active_sequence failures failures_total",
+		Retryable: "outcome import_id",
 		Error:     "outcome",
 	}[o.Kind]
-	if o.Kind == Retryable {
+	if o.Kind == Retryable && noID {
 		want = "outcome"
-		if o.ImportID != "" {
-			want = "outcome import_id"
-		}
 	}
 	if got := strings.Join(lineKeys(t, o.Line()), " "); got != want {
 		t.Errorf("%s line keys %q, want %q: %s", o.Kind, got, want, o.Line())
 	}
 	var v struct {
+		ImportID      json.RawMessage    `json:"import_id"`
 		Failures      *[]Failure         `json:"failures"`
 		ControlTotals *map[string]Totals `json:"control_totals"`
 	}
 	json.Unmarshal(o.Line(), &v)
 	if strings.Contains(want, "failures") && v.Failures == nil || strings.Contains(want, "control_totals") && v.ControlTotals == nil {
 		t.Errorf("an empty collection encoded as null: %s", o.Line())
+	}
+	switch id := string(v.ImportID); {
+	case !strings.Contains(want, "import_id"):
+	case noID && id != "null":
+		t.Errorf("import_id %s, want null: %s", id, o.Line())
+	case !noID && (len(id) < 3 || id[0] != '"'):
+		t.Errorf("import_id %s, want an ID: %s", id, o.Line())
 	}
 }
 
@@ -816,6 +824,16 @@ func TestRetries(t *testing.T) {
 		wantOutcome(t, o, Retryable, 2)
 		if n := count(log, "POST "+creates+" 200"); n != 5 || fmt.Sprint(e.clock.Sleeps()) != "[1s 2s 4s 8s]" {
 			t.Errorf("%d creates, sleeps %v", n, e.clock.Sleeps())
+		}
+	})
+	t.Run("a TLS handshake that fails", func(t *testing.T) {
+		e := newEnv(t)
+		hs := httptest.NewTLSServer(e.st) // a certificate the client does not trust
+		defer hs.Close()
+		o, log := e.run(e.client(func(c *Config) { c.URL = hs.URL }), e.delivery(push5, 2, seqD02, e.m1))
+		wantOutcome(t, o, Retryable, 2)
+		if len(log) != 0 || fmt.Sprint(e.clock.Sleeps()) != "[1s 2s 4s 8s]" {
+			t.Errorf("requests %v, sleeps %v", log, e.clock.Sleeps())
 		}
 	})
 	t.Run("no listener", func(t *testing.T) {
@@ -1087,6 +1105,9 @@ func (f *failFile) Read(p []byte) (int, error) {
 	switch f.op {
 	case "held read", "part read", "descriptor read":
 		return 0, fmt.Errorf("read refused")
+	case "part late read":
+		time.Sleep(100 * time.Millisecond)
+		return 0, fmt.Errorf("read refused")
 	case "held short":
 		if len(f.data) == 0 {
 			return 0, io.EOF
@@ -1211,6 +1232,26 @@ func TestLocalErrors(t *testing.T) {
 			}
 		})
 	}
+	// PulsusDB refuses the part before reading it, while the file's read is still to fail:
+	// the error is recorded on one goroutine and read on another (run with -race).
+	t.Run("a refusal while the part file fails", func(t *testing.T) {
+		e := newEnv(t)
+		hs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == "PUT" && strings.Contains(r.URL.Path, "/parts/") {
+				w.WriteHeader(409)
+				return
+			}
+			e.st.ServeHTTP(w, r)
+		}))
+		defer hs.Close()
+		d := e.delivery(push5, 2, seqD02, e.m1)
+		d.Parts.FS = failFS{FS: parquet.OS, op: "part late read"}
+		o, _ := e.run(e.client(func(c *Config) { c.URL = hs.URL }), d)
+		if o.Kind != Failed && o.Kind != Error {
+			t.Errorf("outcome %+v", o)
+		}
+		time.Sleep(200 * time.Millisecond) // the late read ends while the test still runs
+	})
 	t.Run("a respool that fails", func(t *testing.T) {
 		e := newEnv(t)
 		e.registerRaw(e.m1)
@@ -1425,6 +1466,11 @@ func TestDestinations(t *testing.T) {
 		{"p.example", ""},
 		{"https:p.example", ""},
 		{"http://[::1", ""},
+		{"http://p.example:99999", ""},
+		{"http://p.example:0", ""},
+		{"https://p.example/a%2F", "https://p.example/a%2F" + path},
+		{"https://p.example/a%2F/", "https://p.example/a%2F" + path},
+		{"https://p.example/a%2Fb/", "https://p.example/a%2Fb" + path},
 		{"", ""},
 	} {
 		d, err := ParseDestination(c.base)
@@ -1464,37 +1510,69 @@ func TestDestinations(t *testing.T) {
 	}
 }
 
-// TestPollSchedule: each GET is sent PollEvery after the previous answer, a GET's or a replay's, when requests take time.
+// TestPollSchedule pins Table D: when each GET and replay of step 4 is sent,
+// on the fake clock. A14: GETs keep a fixed 10 s schedule. A15: after a
+// replay, whoever asked for it, the next GET is 10 s after the replay's
+// answer, and the fixed schedule goes on from there.
 func TestPollSchedule(t *testing.T) {
-	e := newEnv(t)
-	type req struct {
-		method string
-		at     time.Time
-	}
-	var reqs []req
-	e.st.SetKnobs(pulsustest.Knobs{LoadFailures: 2, HoldAt: "", After: func(q pulsustest.Request) {
-		if q.Method == "GET" || strings.HasSuffix(q.Path, "/replay") {
-			reqs = append(reqs, req{q.Method, e.clock.Now()})
-			e.clock.Advance(3 * time.Second) // the request takes 3 s
-		}
-	}})
-	o, _ := e.run(e.client(), e.delivery(push5, 2, seqD02, e.m1))
-	wantOutcome(t, o, Published, 0)
-	var seq []string
-	for _, r := range reqs {
-		seq = append(seq, r.method)
-	}
-	if strings.Join(seq, " ") != "GET POST GET POST GET" {
-		t.Fatalf("requests %v", seq)
-	}
-	for i := 1; i < len(reqs); i++ {
-		gap := reqs[i].at.Sub(reqs[i-1].at.Add(3 * time.Second))
-		want := PollEvery
-		if reqs[i].method == "POST" {
-			want = 0 // a replay follows its GET's answer at once
-		}
-		if gap != want {
-			t.Errorf("request %d (%s): %v after the previous answer, want %v", i, reqs[i].method, gap, want)
-		}
+	never := time.Duration(-1)
+	for _, c := range []struct {
+		name     string
+		took     time.Duration // each GET and replay takes this long
+		timeout  time.Duration // poll_timeout; 0 the default
+		publish  time.Duration // a GET sent at or after this sees the import published; never: it stays ready
+		loadFail int           // replay-eligible failures before a load succeeds
+		byCreate bool          // the import is failed and replay-eligible before the create
+		want     string        // requests from the start of step 4, in seconds; R a replay
+		kind     Kind
+	}{
+		{"D1 zero-length requests", 0, 0, 25 * time.Second, 0, false, "G0 G10 G20 G30", Published},
+		{"D2 3-second requests keep the fixed schedule", 3 * time.Second, 25 * time.Second, 18 * time.Second, 0, false, "G0 G10 G20", Published},
+		{"D3 a replay requested by the create", 3 * time.Second, 0, 0, 1, true, "R0 G13", Unchanged},
+		{"D4 a replay requested by a GET", 3 * time.Second, 0, 0, 1, false, "G0 R3 G16", Published},
+		{"D5 two replays", 3 * time.Second, 0, 0, 2, false, "G0 R3 G16 R19 G32", Published},
+		{"D6 the fixed schedule goes on from the replay", 3 * time.Second, 0, 40 * time.Second, 1, false, "G0 R3 G16 G26 G36 G46", Published},
+		{"D7 publication just before the timeout", 0, 30 * time.Second, 30 * time.Second, 0, false, "G0 G10 G20 G30", Published},
+		{"D8 publication just after the timeout", 0, 30 * time.Second, 31 * time.Second, 0, false, "G0 G10 G20 G30", Retryable},
+		{"D9 poll_timeout crossed mid-wait", 3 * time.Second, 25 * time.Second, never, 0, false, "G0 G10 G20", Retryable},
+		{"D10 poll_timeout crossed mid-wait after a replay", 3 * time.Second, 12 * time.Second, never, 1, false, "G0 R3", Retryable},
+		{"D11 a replay-eligible failure at the timeout is not replayed", 0, 20 * time.Second, 0, 100, false, "G0 R0 G10 R10 G20", Retryable},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			e := newEnv(t)
+			d := e.delivery(push5, 2, seqD02, e.m1)
+			if c.byCreate {
+				e.registerRaw(e.m1)
+				e.st.SetKnobs(pulsustest.Knobs{LoadFailures: c.loadFail})
+				e.rawUpload(d, idD02, 1, seqD02, true)
+			}
+			start := e.clock.Now()
+			var got []string
+			k := pulsustest.Knobs{LoadFailures: c.loadFail, After: func(q pulsustest.Request) {
+				if q.Method == "GET" || strings.HasSuffix(q.Path, "/replay") {
+					tag := "G"
+					if q.Method == "POST" {
+						tag = "R"
+					}
+					got = append(got, fmt.Sprintf("%s%d", tag, e.clock.Now().Sub(start)/time.Second))
+					e.clock.Advance(c.took)
+				}
+			}}
+			if c.byCreate {
+				k.LoadFailures = 0
+			}
+			if c.publish != 0 {
+				k.HoldAt = "ready"
+				k.Release = func() bool { return c.publish != never && e.clock.Now().Sub(start) >= c.publish }
+			}
+			e.st.SetKnobs(k)
+			o, _ := e.run(e.client(func(cfg *Config) { cfg.PollTimeout = c.timeout }), d)
+			if o.Kind != c.kind {
+				t.Errorf("outcome %s, want %s", o.Kind, c.kind)
+			}
+			if g := strings.Join(got, " "); g != c.want {
+				t.Errorf("requests %s, want %s", g, c.want)
+			}
+		})
 	}
 }
