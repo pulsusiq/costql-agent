@@ -2,10 +2,23 @@
 package config
 
 import (
+	"bytes"
 	"errors"
+	"fmt"
+	"os"
+	"strings"
 	"time"
 
 	"gopkg.in/yaml.v3"
+)
+
+// Defaults of design §4.
+const (
+	DefaultStateFile      = "state/agent.json"
+	DefaultSpoolDir       = "spool"
+	DefaultMaxRowsPerPart = 1_000_000
+	DefaultPollTimeout    = 30 * time.Minute
+	DefaultInterval       = 6 * time.Hour
 )
 
 // PulsusDB is where the agent pushes.
@@ -14,7 +27,7 @@ type PulsusDB struct {
 	Tenant       string `yaml:"tenant"`
 	Username     string `yaml:"username"`
 	PasswordFile string `yaml:"password_file"`
-	Password     string `yaml:"-"`
+	Password     string `yaml:"-"` // read from PasswordFile
 }
 
 // Source is one configured source.
@@ -22,7 +35,7 @@ type Source struct {
 	ID       string        `yaml:"id"`
 	Provider string        `yaml:"provider"`
 	Interval time.Duration `yaml:"interval"`
-	Settings yaml.Node     `yaml:"settings"`
+	Settings yaml.Node     `yaml:"settings"` // the provider's block, undecoded
 }
 
 // Config is the whole file.
@@ -36,8 +49,72 @@ type Config struct {
 	Sources        []Source      `yaml:"sources"`
 }
 
-// Load reads and checks a configuration file.
-func Load(path string) (*Config, error) { return nil, errors.New("not built") }
+// file is the YAML as written; a pointer tells a field given from one absent.
+type file struct {
+	PulsusDB       PulsusDB       `yaml:"pulsusdb"`
+	StateFile      *string        `yaml:"state_file"`
+	SpoolDir       *string        `yaml:"spool_dir"`
+	Listen         string         `yaml:"listen"`
+	MaxRowsPerPart *uint64        `yaml:"max_rows_per_part"`
+	PollTimeout    *time.Duration `yaml:"poll_timeout"`
+	Sources        []struct {
+		ID       string         `yaml:"id"`
+		Provider string         `yaml:"provider"`
+		Interval *time.Duration `yaml:"interval"`
+		Settings yaml.Node      `yaml:"settings"`
+	} `yaml:"sources"`
+}
+
+// Load reads and checks a configuration file; unknown keys are refused.
+func Load(path string) (*Config, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var f file
+	d := yaml.NewDecoder(bytes.NewReader(b))
+	d.KnownFields(true)
+	if err := d.Decode(&f); err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	c := &Config{PulsusDB: f.PulsusDB, Listen: f.Listen,
+		StateFile: or(f.StateFile, DefaultStateFile), SpoolDir: or(f.SpoolDir, DefaultSpoolDir),
+		MaxRowsPerPart: or(f.MaxRowsPerPart, DefaultMaxRowsPerPart), PollTimeout: or(f.PollTimeout, DefaultPollTimeout)}
+	switch {
+	case c.PulsusDB.URL == "":
+		return nil, fmt.Errorf("%s: pulsusdb.url is required", path)
+	case c.PulsusDB.Tenant == "":
+		return nil, fmt.Errorf("%s: pulsusdb.tenant is required", path)
+	case c.MaxRowsPerPart == 0:
+		return nil, fmt.Errorf("%s: max_rows_per_part must be at least 1", path)
+	}
+	for i, s := range f.Sources {
+		if s.ID == "" || s.Provider == "" {
+			return nil, fmt.Errorf("%s: sources[%d] needs id and provider", path, i)
+		}
+		c.Sources = append(c.Sources, Source{ID: s.ID, Provider: s.Provider, Interval: or(s.Interval, DefaultInterval), Settings: s.Settings})
+	}
+	if p := c.PulsusDB.PasswordFile; p != "" {
+		pw, err := os.ReadFile(p)
+		if err != nil {
+			return nil, fmt.Errorf("%s: pulsusdb.password_file: %w", path, err)
+		}
+		c.PulsusDB.Password = strings.TrimSuffix(string(pw), "\n")
+	}
+	return c, nil
+}
+
+func or[T any](p *T, def T) T {
+	if p == nil {
+		return def
+	}
+	return *p
+}
 
 // CheckRun checks what the run command needs beyond Load.
-func (c *Config) CheckRun() error { return nil }
+func (c *Config) CheckRun() error {
+	if c.Listen == "" {
+		return errors.New("listen is required by run")
+	}
+	return nil
+}

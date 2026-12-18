@@ -4,6 +4,9 @@ package focus
 
 import (
 	"fmt"
+	"slices"
+	"strings"
+	"time"
 
 	"github.com/pulsusiq/costql-agent/internal/dec"
 )
@@ -25,7 +28,9 @@ const (
 	JSON
 )
 
-func (k Kind) String() string { return "" }
+var kindNames = [...]string{String: "String", Decimal: "Decimal", DateTime: "DateTime", JSON: "JSON"}
+
+func (k Kind) String() string { return kindNames[k] }
 
 // Column is one FOCUS column as the specification declares it.
 type Column struct {
@@ -35,11 +40,27 @@ type Column struct {
 	Nullable bool
 }
 
+var byName = func() map[string]Column {
+	m := make(map[string]Column, len(costAndUsage15))
+	for _, c := range costAndUsage15 {
+		m[c.Name] = c
+	}
+	return m
+}()
+
 // Columns15 is the FOCUS 1.5 Cost and Usage column table, in byte order of name.
-func Columns15() []Column { return nil }
+func Columns15() []Column { return slices.Clone(costAndUsage15) }
 
 // Lookup gives a FOCUS 1.5 Cost and Usage column, or an x_ column of kind String.
-func Lookup(name string) (Column, bool) { return Column{}, false }
+func Lookup(name string) (Column, bool) {
+	if c, ok := byName[name]; ok {
+		return c, true
+	}
+	if strings.HasPrefix(name, "x_") {
+		return Column{Name: name, Kind: String, Level: "Extension", Nullable: true}, true
+	}
+	return Column{}, false
+}
 
 // Value is one cell.
 type Value struct {
@@ -66,4 +87,6 @@ func (e *CellError) Error() string {
 func (e *CellError) Unwrap() error { return e.Err }
 
 // FormatMicros is a timestamp's canonical text.
-func FormatMicros(us int64) string { return "" }
+func FormatMicros(us int64) string {
+	return time.UnixMicro(us).UTC().Format("2006-01-02T15:04:05.000000Z")
+}

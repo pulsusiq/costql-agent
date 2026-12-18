@@ -1,13 +1,45 @@
 package push
 
-import "github.com/pulsusiq/costql-agent/internal/focus"
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"strconv"
 
-// ProductionID is a production delivery's ID.
+	"github.com/gowebpki/jcs"
+
+	"github.com/pulsusiq/costql-agent/internal/focus"
+)
+
+// ProductionID is a production delivery's ID: the SHA-256 of the RFC 8785 array
+// [source, dataset, [scope…], [sequence elements as decimal strings…]].
 func ProductionID(source string, dataset focus.Dataset, scope []string, seq []uint64) string {
-	return ""
+	return idOf([]any{source, string(dataset), scope, seqText(seq)})
 }
 
-// ValidationID is a validation import's ID (A13).
+// ValidationID is a validation import's ID (A13): ["validate", source, dataset,
+// [scope…], [sequence…], manifest SHA-256, content hash].
 func ValidationID(source string, dataset focus.Dataset, scope []string, seq []uint64, manifestSHA, contentHash string) string {
-	return ""
+	return idOf([]any{"validate", source, string(dataset), scope, seqText(seq), manifestSHA, contentHash})
+}
+
+func seqText(seq []uint64) []string {
+	out := make([]string, len(seq))
+	for i, v := range seq {
+		out[i] = strconv.FormatUint(v, 10)
+	}
+	return out
+}
+
+func idOf(v []any) string {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		panic(err) // strings and string arrays always marshal
+	}
+	canon, err := jcs.Transform(raw)
+	if err != nil {
+		panic(err)
+	}
+	sum := sha256.Sum256(canon)
+	return hex.EncodeToString(sum[:])
 }

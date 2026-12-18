@@ -630,7 +630,7 @@ func TestClassification(t *testing.T) {
 		row{name: "A10 part 200", want: full, kind: Published},
 		row{name: "A11 part 409", knobs: func(*env) pulsustest.Knobs {
 			return pulsustest.Knobs{Inject: []pulsustest.Inject{{Match: pulsustest.Match{Method: "PUT", Path: part("imp-1", 2)}, Status: 409}}}
-		}, want: full[:4], kind: Failed},
+		}, want: append(slices.Clone(full[:3]), L("PUT", part("imp-1", 2), 409)), kind: Failed},
 		row{name: "A12 commit 202", want: full, kind: Published},
 		row{name: "A13 commit 409", knobs: func(*env) pulsustest.Knobs {
 			return pulsustest.Knobs{Inject: []pulsustest.Inject{{Match: pulsustest.Match{Method: "POST", Path: commit("imp-1"), Times: 1}, Status: 409}}}

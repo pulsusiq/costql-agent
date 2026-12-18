@@ -144,7 +144,8 @@ func TestPushMemoryFlat(t *testing.T) {
 		cmd, out := agent(t, args, "COSTQL_AGENT_VMHWM="+hwm)
 		cmd.Wait()
 		kib, _ := readHWM(t, hwm)
-		t.Logf("%d rows: VmHWM %d KiB, %s", rows, kib, strings.TrimSpace(out.String()))
+		line := strings.TrimSpace(out.String())
+		t.Logf("%d rows: VmHWM %d KiB, %.80s", rows, kib, line)
 		return kib, out.String()
 	}
 	small, out := run(50000, pulsustest.Knobs{}, "1,1,50000")

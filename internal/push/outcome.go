@@ -1,5 +1,7 @@
 package push
 
+import "encoding/json"
+
 // Kind is a delivery's outcome.
 type Kind string
 
@@ -42,7 +44,59 @@ type Outcome struct {
 }
 
 // ExitCode is the command's exit status for the outcome.
-func (o Outcome) ExitCode() int { return -1 }
+func (o Outcome) ExitCode() int {
+	switch o.Kind {
+	case Published, Unchanged, Validated:
+		return 0
+	case Failed:
+		return 1
+	case Retryable:
+		return 2
+	}
+	return 3
+}
+
+type doneLine struct {
+	Outcome       Kind              `json:"outcome"`
+	ImportID      string            `json:"import_id"`
+	State         string            `json:"state"`
+	ControlTotals map[string]Totals `json:"control_totals,omitempty"`
+}
+
+type failedLine struct {
+	Outcome        Kind      `json:"outcome"`
+	ImportID       string    `json:"import_id,omitempty"`
+	State          string    `json:"state,omitempty"`
+	Reason         string    `json:"reason"`
+	ActiveSequence []uint64  `json:"active_sequence"`
+	Failures       []Failure `json:"failures"`
+	FailuresTotal  int       `json:"failures_total"`
+}
+
+type otherLine struct {
+	Outcome  Kind   `json:"outcome"`
+	ImportID string `json:"import_id,omitempty"`
+}
 
 // Line is the outcome's stdout line, JSON, ending "\n".
-func (o Outcome) Line() []byte { return nil }
+func (o Outcome) Line() []byte {
+	var v any
+	switch o.Kind {
+	case Published, Unchanged:
+		v = doneLine{Outcome: o.Kind, ImportID: o.ImportID, State: o.State}
+	case Validated:
+		v = doneLine{Outcome: o.Kind, ImportID: o.ImportID, State: o.State, ControlTotals: o.ControlTotals}
+	case Failed:
+		f := o.Failures
+		if f == nil {
+			f = []Failure{}
+		}
+		v = failedLine{o.Kind, o.ImportID, o.State, o.Reason, o.ActiveSequence, f, o.FailuresTotal}
+	case Retryable:
+		v = otherLine{Outcome: o.Kind, ImportID: o.ImportID}
+	default:
+		v = otherLine{Outcome: Error}
+	}
+	b, _ := json.Marshal(v)
+	return append(b, '\n')
+}
