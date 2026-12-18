@@ -547,6 +547,17 @@ func TestValidateOnly(t *testing.T) {
 			t.Errorf("an empty validation, create %s: %s %v", want, got, log)
 		}
 	}
+	t.Run("PulsusDB's answer without control_totals", func(t *testing.T) {
+		e := newEnv(t)
+		e.st.SetKnobs(pulsustest.Knobs{Inject: []pulsustest.Inject{{Match: pulsustest.Match{Method: "POST", Path: creates}, Status: 200,
+			Body: []byte(`{"import_id":"imp-9","state":"validated","rows_per_part":2,"parts_held":[]}`)}}})
+		d := e.delivery(push5, 2, seqD02, e.m1)
+		d.ValidateOnly = true
+		o, _ := e.run(e.client(), d)
+		if got := string(o.Line()); got != `{"outcome":"validated","import_id":"imp-9","state":"validated","control_totals":{}}`+"\n" {
+			t.Errorf("line %s", got)
+		}
+	})
 	if e.st.Published(tenant, src) != 0 {
 		t.Error("a validation published")
 	}
