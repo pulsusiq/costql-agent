@@ -748,6 +748,14 @@ func wantKeys(t *testing.T, o Outcome) {
 	if got := strings.Join(lineKeys(t, o.Line()), " "); got != want {
 		t.Errorf("%s line keys %q, want %q: %s", o.Kind, got, want, o.Line())
 	}
+	var v struct {
+		Failures      *[]Failure         `json:"failures"`
+		ControlTotals *map[string]Totals `json:"control_totals"`
+	}
+	json.Unmarshal(o.Line(), &v)
+	if strings.Contains(want, "failures") && v.Failures == nil || strings.Contains(want, "control_totals") && v.ControlTotals == nil {
+		t.Errorf("an empty collection encoded as null: %s", o.Line())
+	}
 }
 
 func TestDroppedAnswer(t *testing.T) {

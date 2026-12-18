@@ -355,7 +355,7 @@ func TestDL18(t *testing.T) {
 	s.want("resent after version 2", st, b, 200, "import_id", `"imp-1"`, "state", `"published"`)
 	other := strings.Replace(body, fx5.hash, fxIM.hash, 1)
 	st, b = s.do("POST", createsPath("gcp-main"), other)
-	s.want("its ID, another hash", st, b, 409, "state", `"quarantined"`, "reason", `"sequence_conflict"`)
+	s.want("its ID, another hash", st, b, 409, "state", `"quarantined"`, "reason", `"sequence_conflict"`, "failures", "[]", "parts_held", "[]", "control_totals", "null")
 	if s.st.Published(tenant, "gcp-main") != 1 {
 		t.Errorf("%d publications", s.st.Published(tenant, "gcp-main"))
 	}
