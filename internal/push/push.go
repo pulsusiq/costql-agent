@@ -111,7 +111,9 @@ func NewClient(cfg Config) *Client {
 		// retry count of do never sees.
 		DisableKeepAlives: true,
 	}
-	return &Client{cfg: cfg, http: &http.Client{Transport: tr}, log: cfg.Log}
+	// A redirect is an answer like any other, classified by do: never followed.
+	noRedirect := func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return &Client{cfg: cfg, http: &http.Client{Transport: tr, CheckRedirect: noRedirect}, log: cfg.Log}
 }
 
 // Timeouts are the client's connect, header and body timeouts.
@@ -163,6 +165,25 @@ type answer struct {
 
 var errExhausted = errors.New("no answer acted on after every try")
 
+// localError is a failure on this machine, not an answer of PulsusDB's: an
+// error outcome (exit 3), never retried.
+type localError struct{ err error }
+
+func (e *localError) Error() string { return e.err.Error() }
+func (e *localError) Unwrap() error { return e.err }
+
+func local(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &localError{err}
+}
+
+func isLocal(err error) bool {
+	var l *localError
+	return errors.As(err, &l)
+}
+
 // do sends a request until an answer it acts on, at most Tries times, sleeping 1, 2, 4 and 8 s between.
 func (c *Client) do(ctx context.Context, r request) (answer, error) {
 	lost := false
@@ -208,7 +229,8 @@ func (i *idleReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// try sends one request: acted when its answer is one r acts on and was read whole.
+// try sends one request. An answer is acted on by its status alone, except an
+// import, which must also be read whole; err is a local error.
 func (c *Client) try(ctx context.Context, r request, lost bool) (a answer, acted, answered bool, err error) {
 	rctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -216,7 +238,7 @@ func (c *Client) try(ctx context.Context, r request, lost bool) (a answer, acted
 	var n int64
 	if r.body != nil {
 		if body, n, err = r.body(); err != nil {
-			return answer{}, false, false, err
+			return answer{}, false, false, local(err)
 		}
 	}
 	req, err := http.NewRequestWithContext(rctx, r.method, c.cfg.URL+r.path, body)
@@ -224,7 +246,7 @@ func (c *Client) try(ctx context.Context, r request, lost bool) (a answer, acted
 		if body != nil {
 			body.Close()
 		}
-		return answer{}, false, false, err
+		return answer{}, false, false, local(err)
 	}
 	if body != nil {
 		req.ContentLength = n
@@ -243,19 +265,19 @@ func (c *Client) try(ctx context.Context, r request, lost bool) (a answer, acted
 	if err != nil {
 		return answer{}, false, false, nil
 	}
-	defer resp.Body.Close()
-	timer := time.AfterFunc(c.cfg.BodyTimeout, cancel)
-	defer timer.Stop()
-	rd := &idleReader{r: resp.Body, t: timer, d: c.cfg.BodyTimeout}
+	defer resp.Body.Close() // a body other than an import's is never read
 	a.status = resp.StatusCode
 	if !slices.Contains(r.acted, a.status) && !(lost && slices.Contains(r.actedAfter, a.status)) {
-		io.Copy(io.Discard, io.LimitReader(rd, maxBody))
 		return a, false, true, nil
 	}
-	if r.decode {
-		a.imp, err = c.decode(rd, r)
-	} else {
-		_, err = io.Copy(io.Discard, io.LimitReader(rd, maxBody))
+	if !r.decode {
+		return a, true, true, nil
+	}
+	timer := time.AfterFunc(c.cfg.BodyTimeout, cancel)
+	defer timer.Stop()
+	a.imp, err = c.decode(&idleReader{r: resp.Body, t: timer, d: c.cfg.BodyTimeout}, r)
+	if isLocal(err) {
+		return a, false, true, err
 	}
 	if err != nil {
 		return a, false, false, nil
@@ -265,9 +287,6 @@ func (c *Client) try(ctx context.Context, r request, lost bool) (a answer, acted
 
 // decode reads an import answer as a stream: parts_held into the held file when asked, each failure logged as it is read.
 func (c *Client) decode(rd io.Reader, r request) (importView, error) {
-	if r.held != "" {
-		r.heldFS.Remove(r.held) // an answer without parts_held holds none
-	}
 	return decodeTo(rd, r.held, r.heldFS, func(id string, f Failure) {
 		if id == "" {
 			id = r.importID
@@ -298,14 +317,18 @@ type pushRun struct {
 
 func (p *pushRun) retryable() Outcome { return Outcome{Kind: Retryable, ImportID: p.importID} }
 
-func (p *pushRun) failed(reason string) Outcome {
-	return Outcome{Kind: Failed, ImportID: p.importID, State: p.state, Reason: reason}
+// ended is the outcome of a request that got no answer acted on: an error
+// outcome for a local error, else retryable.
+func (p *pushRun) ended(err error) Outcome {
+	if isLocal(err) {
+		p.c.log.Error("local", "import_id", p.importID, "error", err.Error())
+		return Outcome{Kind: Error, ImportID: p.importID}
+	}
+	return p.retryable()
 }
 
-// classified is a failed outcome from an import's answer.
-func (p *pushRun) classified(im importView) Outcome {
-	return Outcome{Kind: Failed, ImportID: p.importID, State: im.State, Reason: im.Reason,
-		ActiveSequence: im.ActiveSequence, Failures: im.Failures, FailuresTotal: im.FailuresTotal}
+func (p *pushRun) failed(reason string) Outcome {
+	return Outcome{Kind: Failed, ImportID: p.importID, State: p.state, Reason: reason}
 }
 
 func (p *pushRun) seen(im importView) {
@@ -315,6 +338,44 @@ func (p *pushRun) seen(im importView) {
 	p.state = im.State
 }
 
+// next is what follows an import's answer.
+type next int
+
+const (
+	toReceive next = iota // send the parts it lacks, then commit
+	toEnd                 // the outcome is decided
+	toReplay              // replay it, then poll
+	toWait                // poll again
+)
+
+// judge is the one decision on an import's state, for the create's answer and
+// every GET alike (§4.5 A3–A9 and A14–A18); the caller says what a receiving
+// import means to it.
+func (p *pushRun) judge(im importView) (next, Outcome) {
+	switch {
+	case im.State == "receiving":
+		return toReceive, Outcome{}
+	case im.State == "published" || im.State == "superseded":
+		kind := Unchanged
+		if p.sentCommit {
+			kind = Published
+		}
+		return toEnd, Outcome{Kind: kind, ImportID: p.importID, State: im.State}
+	case im.State == "validated" && p.d.ValidateOnly:
+		totals := im.ControlTotals
+		if totals == nil {
+			totals = map[string]Totals{}
+		}
+		return toEnd, Outcome{Kind: Validated, ImportID: p.importID, State: im.State, ControlTotals: totals}
+	case im.State == "failed" && im.ReplayEligible:
+		return toReplay, Outcome{}
+	case im.State == "failed" || im.State == "quarantined":
+		return toEnd, Outcome{Kind: Failed, ImportID: p.importID, State: im.State, Reason: im.Reason,
+			ActiveSequence: im.ActiveSequence, Failures: im.Failures, FailuresTotal: im.FailuresTotal}
+	}
+	return toWait, Outcome{}
+}
+
 func (p *pushRun) run(ctx context.Context) Outcome {
 	c, d := p.c, p.d
 	if !d.ValidateOnly {
@@ -322,7 +383,7 @@ func (p *pushRun) run(ctx context.Context) Outcome {
 		a, err := c.do(ctx, request{method: http.MethodPut, path: "/api/v1/cost/sources/" + d.Source + "/manifests/" + v,
 			body: bytesBody(d.Manifest.Bytes), acted: []int{200, 201, 409}})
 		if err != nil {
-			return p.retryable()
+			return p.ended(err)
 		}
 		c.log.Info("manifest", "source", d.Source, "mapping_version", d.Manifest.MappingVersion, "status", a.status)
 		if a.status == 409 {
@@ -332,49 +393,44 @@ func (p *pushRun) run(ctx context.Context) Outcome {
 	for attempt := 1; ; attempt++ {
 		body, err := json.Marshal(createOf(d))
 		if err != nil {
-			return Outcome{Kind: Error}
+			return p.ended(local(err))
 		}
 		a, err := c.do(ctx, request{method: http.MethodPost, path: "/api/v1/cost/sources/" + d.Source + "/imports",
 			body: bytesBody(body), header: [][2]string{{"Content-Type", "application/json"}},
 			acted: []int{200, 201, 409}, decode: true, held: p.held, heldFS: d.Parts.FS})
 		if err != nil {
-			return p.retryable()
+			return p.ended(err)
 		}
 		im := a.imp
 		p.seen(im)
 		c.log.Info("import", "source", d.Source, "scope", d.Scope, "sequence", d.Sequence, "status", a.status, "import_id", im.ID, "state", im.State)
 		if a.status == 409 {
-			return p.classified(im)
+			im.State = "quarantined" // a 409 create is a refusal whatever its body says
 		}
-		switch {
-		case im.State == "receiving":
-			if o, done := p.receive(ctx, im); done {
-				return o
-			}
-			cm, err := c.do(ctx, request{method: http.MethodPost, path: "/api/v1/cost/imports/" + p.importID + "/commit", acted: []int{202, 409}})
-			if err != nil {
+		switch n, o := p.judge(im); n {
+		case toEnd:
+			return o
+		case toReplay:
+			return p.poll(ctx, true)
+		case toWait:
+			return p.poll(ctx, false)
+		}
+		if o, stop := p.receive(ctx, im); stop {
+			return o
+		}
+		cm, err := c.do(ctx, request{method: http.MethodPost, path: "/api/v1/cost/imports/" + p.importID + "/commit", acted: []int{202, 409}})
+		if err != nil {
+			return p.ended(err)
+		}
+		c.log.Info("commit", "import_id", p.importID, "status", cm.status)
+		if cm.status == 409 {
+			if attempt == Tries {
 				return p.retryable()
 			}
-			c.log.Info("commit", "import_id", p.importID, "status", cm.status)
-			if cm.status == 409 {
-				if attempt == Tries {
-					return p.retryable()
-				}
-				continue
-			}
-			p.sentCommit = true
-			return p.poll(ctx, false)
-		case im.State == "published" || im.State == "superseded":
-			return Outcome{Kind: Unchanged, ImportID: p.importID, State: im.State}
-		case im.State == "validated" && d.ValidateOnly:
-			return Outcome{Kind: Validated, ImportID: p.importID, State: im.State, ControlTotals: im.ControlTotals}
-		case im.State == "failed" && im.ReplayEligible:
-			return p.poll(ctx, true)
-		case im.State == "failed" || im.State == "quarantined":
-			return p.classified(im)
-		default:
-			return p.poll(ctx, false)
+			continue
 		}
+		p.sentCommit = true
+		return p.poll(ctx, false)
 	}
 }
 
@@ -387,7 +443,7 @@ func (p *pushRun) receive(ctx context.Context, im importView) (Outcome, bool) {
 			if ctx.Err() != nil {
 				return p.retryable(), true
 			}
-			return Outcome{Kind: Error}, true
+			return p.ended(local(err)), true
 		}
 		d.Parts = sp
 	}
@@ -395,7 +451,7 @@ func (p *pushRun) receive(ctx context.Context, im importView) (Outcome, bool) {
 	err := walk(d.Parts.FS, p.held, uint64(d.Parts.Count), func(n uint64) error {
 		part, err := d.Parts.Part(int(n))
 		if err != nil {
-			return err
+			return local(err)
 		}
 		a, err := c.do(ctx, request{method: http.MethodPut, path: "/api/v1/cost/imports/" + p.importID + "/parts/" + strconv.FormatUint(n, 10),
 			body: func() (io.ReadCloser, int64, error) {
@@ -417,63 +473,63 @@ func (p *pushRun) receive(ctx context.Context, im importView) (Outcome, bool) {
 	switch {
 	case conflict:
 		return p.failed("part_conflict"), true
-	case err != nil && (ctx.Err() != nil || errors.Is(err, errExhausted)):
-		return p.retryable(), true
 	case err != nil:
-		return Outcome{Kind: Error, ImportID: p.importID}, true
+		return p.ended(err), true
 	}
 	return Outcome{}, false
 }
 
 var errStop = errors.New("stop")
 
-// poll is step 4: GET every PollEvery up to and including poll_timeout, replaying a replay-eligible failure.
+// poll is step 4: a GET at 0, PollEvery, 2 PollEvery … from its start, up to
+// and including poll_timeout, replaying a replay-eligible failure.
 func (p *pushRun) poll(ctx context.Context, replayFirst bool) Outcome {
-	c, d := p.c, p.d
-	deadline := c.cfg.Clock.Now().Add(c.cfg.PollTimeout)
-	pctx, cancel := c.cfg.Clock.WithDeadline(ctx, deadline)
+	c := p.c
+	clock := c.cfg.Clock
+	start := clock.Now()
+	deadline := start.Add(c.cfg.PollTimeout)
+	pctx, cancel := clock.WithDeadline(ctx, deadline)
 	defer cancel()
-	replay := func() bool {
+	sendReplay := func() error {
 		a, err := c.do(pctx, request{method: http.MethodPost, path: "/api/v1/cost/imports/" + p.importID + "/replay", acted: []int{202}, actedAfter: []int{409}})
-		if err != nil {
-			return false
+		if err == nil {
+			c.log.Info("replay", "import_id", p.importID, "status", a.status)
 		}
-		c.log.Info("replay", "import_id", p.importID, "status", a.status)
-		return c.cfg.Clock.Sleep(pctx, PollEvery) == nil
+		return err
 	}
-	if replayFirst && !replay() {
-		return p.retryable()
+	k := 0
+	if replayFirst {
+		if err := sendReplay(); err != nil {
+			return p.ended(err)
+		}
+		k = 1
 	}
-	for {
+	for ; ; k++ {
+		if d := start.Add(time.Duration(k) * PollEvery).Sub(clock.Now()); d > 0 {
+			if clock.Sleep(pctx, d) != nil {
+				return p.retryable()
+			}
+		}
 		a, err := c.do(pctx, request{method: http.MethodGet, path: "/api/v1/cost/imports/" + p.importID, acted: []int{200}, decode: true, importID: p.importID})
 		if err != nil {
-			return p.retryable()
+			return p.ended(err)
 		}
 		im := a.imp
 		if im.State != p.state {
 			c.log.Info("state", "import_id", p.importID, "state", im.State)
 		}
 		p.seen(im)
-		before := c.cfg.Clock.Now().Before(deadline)
-		switch {
-		case im.State == "published" || im.State == "superseded":
-			kind := Unchanged
-			if p.sentCommit {
-				kind = Published
-			}
-			return Outcome{Kind: kind, ImportID: p.importID, State: im.State}
-		case im.State == "validated" && d.ValidateOnly:
-			return Outcome{Kind: Validated, ImportID: p.importID, State: im.State, ControlTotals: im.ControlTotals}
-		case im.State == "failed" && im.ReplayEligible:
-			if !before || !replay() {
-				return p.retryable()
-			}
-			continue
-		case im.State == "failed" || im.State == "quarantined":
-			return p.classified(im)
+		n, o := p.judge(im)
+		if n == toEnd {
+			return o
 		}
-		if !before || c.cfg.Clock.Sleep(pctx, PollEvery) != nil {
+		if !clock.Now().Before(deadline) {
 			return p.retryable()
+		}
+		if n == toReplay {
+			if err := sendReplay(); err != nil {
+				return p.ended(err)
+			}
 		}
 	}
 }

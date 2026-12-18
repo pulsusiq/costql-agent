@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"strconv"
 
 	"github.com/pulsusiq/costql-agent/internal/parquet"
@@ -74,6 +75,12 @@ var errAnswer = errors.New("an import answer that is not an object")
 // already read is not receiving; each failure goes to onFailure as it is read.
 func decodeTo(r io.Reader, held string, fs parquet.FS, onFailure func(id string, f Failure)) (importView, error) {
 	var v importView
+	if held != "" {
+		// An answer without parts_held holds none: no list of an earlier answer stays.
+		if err := fs.Remove(held); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return v, local(err)
+		}
+	}
 	d := json.NewDecoder(r)
 	d.UseNumber()
 	if t, err := d.Token(); err != nil || t != json.Delim('{') {
@@ -172,10 +179,11 @@ func skip(d *json.Decoder) error {
 	}
 }
 
+// writeHeld streams parts_held into the held file; a file error is local, a decoding error is not.
 func writeHeld(d *json.Decoder, fs parquet.FS, path string) error {
 	f, err := fs.Create(path)
 	if err != nil {
-		return err
+		return local(err)
 	}
 	w := bufio.NewWriter(f)
 	var b [8]byte
@@ -193,37 +201,54 @@ func writeHeld(d *json.Decoder, fs parquet.FS, path string) error {
 			return err
 		}
 		binary.BigEndian.PutUint64(b[:], n)
-		_, err = w.Write(b[:])
-		return err
+		if _, err := w.Write(b[:]); err != nil {
+			return local(err)
+		}
+		return nil
 	})
 	if err == nil {
-		err = w.Flush()
+		err = local(w.Flush())
 	}
 	if cerr := f.Close(); err == nil {
-		err = cerr
+		err = local(cerr)
 	}
 	return err
 }
 
-// walk calls send for each part 1…count the held file does not name; the file is ascending.
+// walk calls send for each part 1…count the held file does not name; the file
+// is ascending, and no file holds none. A file it cannot read is a local error,
+// before any part it might name is sent.
 func walk(fs parquet.FS, path string, count uint64, send func(n uint64) error) error {
 	r := io.Reader(eofReader{})
-	if f, err := fs.Open(path); err == nil {
+	f, err := fs.Open(path)
+	switch {
+	case err == nil:
 		defer f.Close()
 		r = f
+	case !errors.Is(err, os.ErrNotExist):
+		return local(err)
 	}
 	br := bufio.NewReader(r)
 	var b [8]byte
-	next := func() (uint64, bool) {
-		if _, err := io.ReadFull(br, b[:]); err != nil {
-			return 0, false
+	next := func() (uint64, bool, error) {
+		_, err := io.ReadFull(br, b[:])
+		switch {
+		case err == io.EOF:
+			return 0, false, nil
+		case err != nil:
+			return 0, false, local(fmt.Errorf("the held parts file: %w", err))
 		}
-		return binary.BigEndian.Uint64(b[:]), true
+		return binary.BigEndian.Uint64(b[:]), true, nil
 	}
-	h, ok := next()
+	h, ok, err := next()
+	if err != nil {
+		return err
+	}
 	for n := uint64(1); n <= count; n++ {
 		for ok && h < n {
-			h, ok = next()
+			if h, ok, err = next(); err != nil {
+				return err
+			}
 		}
 		if ok && h == n {
 			continue

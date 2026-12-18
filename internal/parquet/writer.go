@@ -19,6 +19,11 @@ const (
 	RowGroupBytes = 8 << 20
 )
 
+// PageBytes is each column's page buffer. The writer holds one per column, so
+// a full-width file of 69 columns holds 69 of them; at the library's default
+// of 256 KiB those alone pass 17 MiB.
+const PageBytes = 32 << 10
+
 // Schema is a part's schema: the columns in byte order of name, every one OPTIONAL.
 func Schema(cols []focus.Column) *pq.Schema {
 	g := pq.Group{}
@@ -54,7 +59,7 @@ type Writer struct {
 // NewWriter starts a part over cols, which are in byte order of name.
 func NewWriter(out io.Writer, cols []focus.Column) *Writer {
 	return &Writer{
-		w:    pq.NewWriter(out, Schema(cols), pq.Compression(&snappy.Codec{}), createdBy{}),
+		w:    pq.NewWriter(out, Schema(cols), pq.Compression(&snappy.Codec{}), pq.PageBufferSize(PageBytes), createdBy{}),
 		cols: cols,
 		b16:  make([][16]byte, len(cols)),
 	}

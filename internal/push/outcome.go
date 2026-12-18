@@ -57,10 +57,16 @@ func (o Outcome) ExitCode() int {
 }
 
 type doneLine struct {
+	Outcome  Kind   `json:"outcome"`
+	ImportID string `json:"import_id"`
+	State    string `json:"state"`
+}
+
+type validatedLine struct {
 	Outcome       Kind              `json:"outcome"`
 	ImportID      string            `json:"import_id"`
 	State         string            `json:"state"`
-	ControlTotals map[string]Totals `json:"control_totals,omitempty"`
+	ControlTotals map[string]Totals `json:"control_totals"` // {} for a delivery of no rows
 }
 
 type failedLine struct {
@@ -85,7 +91,11 @@ func (o Outcome) Line() []byte {
 	case Published, Unchanged:
 		v = doneLine{Outcome: o.Kind, ImportID: o.ImportID, State: o.State}
 	case Validated:
-		v = doneLine{Outcome: o.Kind, ImportID: o.ImportID, State: o.State, ControlTotals: o.ControlTotals}
+		t := o.ControlTotals
+		if t == nil {
+			t = map[string]Totals{}
+		}
+		v = validatedLine{o.Kind, o.ImportID, o.State, t}
 	case Failed:
 		f := o.Failures
 		if f == nil {

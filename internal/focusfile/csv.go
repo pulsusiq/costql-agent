@@ -2,6 +2,7 @@
 package focusfile
 
 import (
+	"bufio"
 	"encoding/csv"
 	"errors"
 	"fmt"
@@ -58,8 +59,15 @@ type csvReader struct {
 	ord  uint64
 }
 
+// bom is UTF-8's byte-order mark, dropped before the header is parsed.
+const bom = "\xef\xbb\xbf"
+
 func newCSV(f io.ReadCloser) (*csvReader, error) {
-	r := csv.NewReader(f)
+	br := bufio.NewReader(f)
+	if b, err := br.Peek(len(bom)); err == nil && string(b) == bom {
+		br.Discard(len(bom))
+	}
+	r := csv.NewReader(br)
 	r.ReuseRecord = true
 	hdr, err := r.Read()
 	if err == io.EOF {
@@ -69,7 +77,6 @@ func newCSV(f io.ReadCloser) (*csvReader, error) {
 		return nil, &focus.CellError{Err: err}
 	}
 	names := append([]string(nil), hdr...)
-	names[0] = strings.TrimPrefix(names[0], "\ufeff")
 	idx := make(map[string]int, len(names))
 	for i, n := range names {
 		if _, dup := idx[n]; dup {

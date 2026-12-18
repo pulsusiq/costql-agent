@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"syscall"
@@ -28,8 +29,17 @@ import (
 
 func main() { os.Exit(realMain(os.Args[1:])) }
 
+// memoryLimit is the soft limit on the memory the Go runtime manages, unless
+// GOMEMLIMIT sets another. Without it the collector lets the heap reach twice
+// what is live before collecting, which alone takes a full-width file past the
+// 64 MiB bound (plan §8); with it the collector runs sooner instead.
+const memoryLimit = 32 << 20
+
 // realMain runs a command with SIGINT and SIGTERM cancelling it.
 func realMain(args []string) int {
+	if os.Getenv("GOMEMLIMIT") == "" {
+		debug.SetMemoryLimit(memoryLimit)
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	return run(ctx, args, defaultEnv())
