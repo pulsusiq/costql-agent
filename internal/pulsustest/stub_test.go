@@ -488,6 +488,10 @@ func TestDL22(t *testing.T) {
 	if s.state(pid) != "published" {
 		t.Errorf("production import %s", s.state(pid))
 	}
+	empty := fixture{"BilledCost,BillingCurrency,EffectiveCost\n", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "{}", 0}
+	_, eid := s.send("gcp-main", create("v-empty", "CostAndUsage", "[3,1,0]", 3, empty, 0, `,"validate_only":true,"manifest":`+m3), nil, true)
+	st, b = s.do("GET", importPath(eid), "")
+	s.want("an empty validation", st, b, 200, "state", `"validated"`, "control_totals", "{}", "failures", "[]", "reason", "null", "active_sequence", "[2,1794758400000000,4200]", "replay_eligible", "false")
 	if got := s.manifest("gcp-main", 3, m3); got != 201 {
 		t.Errorf("PUT manifests/3 after the validations: %d", got)
 	}
@@ -689,6 +693,10 @@ func TestUnsequenced(t *testing.T) {
 	}
 	if act := s.active("gcp-main", "CostAndUsage"); act.ImportID != b || !act.Unsequenced {
 		t.Errorf("active %+v", act)
+	}
+	s.manifest("gcp-main", 2, m2)
+	if _, c := s.send("gcp-main", create("u3", "CostAndUsage", "[2,1,1]", 2, fx5, 1, ""), parts(t, fx5, 1000000), true); s.state(c) != "published" {
+		t.Errorf("a sequenced delivery after unsequenced ones: %s", s.state(c))
 	}
 }
 

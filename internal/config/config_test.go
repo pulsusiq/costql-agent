@@ -65,7 +65,7 @@ sources:
 	if err := c.CheckRun(); err != nil {
 		t.Errorf("run with listen: %v", err)
 	}
-	c, err = load(t, "pulsusdb: {url: u, tenant: t}\n")
+	c, err = load(t, "pulsusdb: {url: https://u, tenant: t}\n")
 	if err != nil || len(c.Sources) != 0 {
 		t.Errorf("no sources: %v", err)
 	}
@@ -74,13 +74,16 @@ sources:
 	}
 	for name, body := range map[string]string{
 		"no url":                    "pulsusdb: {tenant: t}\n",
-		"no tenant":                 "pulsusdb: {url: u}\n",
-		"a source without id":       "pulsusdb: {url: u, tenant: t}\nsources: [{provider: gcp}]\n",
-		"a source without provider": "pulsusdb: {url: u, tenant: t}\nsources: [{id: s}]\n",
-		"max_rows_per_part 0":       "pulsusdb: {url: u, tenant: t}\nmax_rows_per_part: 0\n",
-		"an unknown key":            "pulsusdb: {url: u, tenant: t}\nspool: x\n",
-		"an unknown nested key":     "pulsusdb: {url: u, tenant: t, token: x}\n",
-		"a missing password file":   "pulsusdb: {url: u, tenant: t, password_file: /nonexistent/pw}\n",
+		"no tenant":                 "pulsusdb: {url: https://u}\n",
+		"a source without id":       "pulsusdb: {url: https://u, tenant: t}\nsources: [{provider: gcp}]\n",
+		"a source without provider": "pulsusdb: {url: https://u, tenant: t}\nsources: [{id: s}]\n",
+		"max_rows_per_part 0":       "pulsusdb: {url: https://u, tenant: t}\nmax_rows_per_part: 0\n",
+		"an unknown key":            "pulsusdb: {url: https://u, tenant: t}\nspool: x\n",
+		"an unknown nested key":     "pulsusdb: {url: https://u, tenant: t, token: x}\n",
+		"a malformed url":           "pulsusdb: {url: \"http://[::1\", tenant: t}\n",
+		"a url without a scheme":    "pulsusdb: {url: \"pulsus.example:9000\", tenant: t}\n",
+		"a url of another scheme":   "pulsusdb: {url: \"ftp://pulsus.example\", tenant: t}\n",
+		"a missing password file":   "pulsusdb: {url: https://u, tenant: t, password_file: /nonexistent/pw}\n",
 	} {
 		if _, err := load(t, body); err == nil {
 			t.Errorf("%s accepted", name)

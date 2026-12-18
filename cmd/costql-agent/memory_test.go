@@ -13,27 +13,44 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/pulsusiq/costql-agent/internal/focus"
 	"github.com/pulsusiq/costql-agent/internal/parquet"
 	"github.com/pulsusiq/costql-agent/internal/pulsustest"
 	"github.com/pulsusiq/costql-agent/internal/push"
 )
 
-// header is push5.csv's columns and 8 optional ones: 31.
-var header = []string{"BilledCost", "BillingAccountId", "BillingAccountName", "BillingAccountType", "BillingCurrency", "BillingPeriodEnd", "BillingPeriodStart",
-	"ChargeCategory", "ChargeClass", "ChargeDescription", "ChargePeriodEnd", "ChargePeriodStart", "ContractedCost", "EffectiveCost", "HostProviderName",
-	"InvoiceIssuerName", "ListCost", "PricingQuantity", "PricingUnit", "ServiceCategory", "ServiceName", "ServiceProviderName", "SubAccountId", "Tags",
-	"ConsumedQuantity", "ConsumedUnit", "ResourceId", "SkuId", "SkuPriceId", "RegionId", "x_AgentRule"}
-
+// writeRows writes n rows of every FOCUS 1.5 Cost and Usage column, each populated: a full-width export.
 func writeRows(t *testing.T, path string, n int) {
 	f, err := os.Create(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	w := bufio.NewWriterSize(f, 1<<20)
-	fmt.Fprintln(w, strings.Join(header, ","))
+	cols := focus.Columns15()
+	names := make([]string, len(cols))
+	for i, c := range cols {
+		names[i] = c.Name
+	}
+	fmt.Fprintln(w, strings.Join(names, ","))
 	for i := 0; i < n; i++ {
-		fmt.Fprintf(w, "%d.%06d,A-1,Acme & Co,Billing Account,USD,2026-12-01T00:00:00Z,2026-11-01T00:00:00Z,Usage,,\"Compute, N2 core\",2026-11-15T%02d:00:00Z,2026-11-15T%02d:00:00Z,%d.5,%d.25,Google Cloud,Google Cloud,%d.75,%d,hour,Compute,Compute Engine,Google Cloud,proj-%d,\"{\"\"team\"\":\"\"pay-%d\"\"}\",%d,hour,res-%d,SKU-%d,SKU-%d:0,europe-west2,R1\n",
-			i%1000, i, (i%24+1)%24, i%24, i%997, i%991, i%983, i%10, i%50, i%7, i%10, i, i%300, i%300)
+		for j, c := range cols {
+			if j > 0 {
+				w.WriteByte(',')
+			}
+			switch {
+			case c.Kind == focus.Decimal:
+				fmt.Fprintf(w, "%d.%06d", i%1000, (i*7+j)%1000000)
+			case c.Kind == focus.DateTime:
+				fmt.Fprintf(w, "2026-11-15T%02d:00:00Z", i%24)
+			case c.Kind == focus.JSON:
+				fmt.Fprintf(w, `"{""k"":""v-%d""}"`, (i+j)%50)
+			case strings.HasSuffix(c.Name, "Currency"):
+				w.WriteString("USD")
+			default:
+				fmt.Fprintf(w, "%s-%d", c.Name[:4], (i+j)%300)
+			}
+		}
+		w.WriteByte('\n')
 	}
 	if err := w.Flush(); err != nil {
 		t.Fatal(err)
@@ -131,7 +148,7 @@ func readHWM(t *testing.T, p string) (int, []string) {
 
 func TestPushMemoryFlat(t *testing.T) {
 	f := newFixture(t)
-	f.cfg = f.config(25000)
+	f.cfg = f.config(0) // the default part size, 1,000,000 rows
 	run := func(rows int, knobs pulsustest.Knobs, seq string) (int, string) {
 		t.Helper()
 		csv := filepath.Join(f.dir, fmt.Sprintf("rows-%d.csv", rows))

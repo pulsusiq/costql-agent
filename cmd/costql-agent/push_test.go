@@ -62,7 +62,10 @@ func newFixture(t *testing.T) *fixture {
 
 func (f *fixture) config(rows int) string {
 	p := filepath.Join(f.dir, fmt.Sprintf("agent-%d.yaml", rows))
-	body := fmt.Sprintf("pulsusdb: {url: %q, tenant: acme}\nspool_dir: %q\nmax_rows_per_part: %d\n", f.url, f.spool, rows)
+	body := fmt.Sprintf("pulsusdb: {url: %q, tenant: acme}\nspool_dir: %q\n", f.url, f.spool)
+	if rows > 0 {
+		body += fmt.Sprintf("max_rows_per_part: %d\n", rows)
+	}
 	if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
 		f.t.Fatal(err)
 	}
@@ -224,6 +227,16 @@ func TestFlags(t *testing.T) {
 			}
 		})
 	}
+	t.Run("a malformed destination", func(t *testing.T) {
+		bad := filepath.Join(f.dir, "bad.yaml")
+		os.WriteFile(bad, []byte("pulsusdb: {url: \"http://[::1\", tenant: acme}\n"), 0o600)
+		args := f.args(push5)
+		args[slices.Index(args, "--config")+1] = bad
+		r := f.run(context.Background(), f.env(nil, nil), args)
+		if r.code != 3 || r.stdout != `{"outcome":"error"}`+"\n" || len(r.requests) != 0 {
+			t.Errorf("exit %d stdout %q requests %v", r.code, r.stdout, r.requests)
+		}
+	})
 	t.Run("spool_dir a regular file", func(t *testing.T) {
 		f.spool = file
 		f.cfg = f.config(2)

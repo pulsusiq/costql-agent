@@ -539,6 +539,14 @@ func TestValidateOnly(t *testing.T) {
 	if len(log) == 0 || log[0] != L("POST", creates, 201) || o.ImportID != "imp-2" {
 		t.Errorf("edited manifest: %v %+v", log, o)
 	}
+	empty := e.delivery(headerOnly(t), 2, seqD02, e.m1)
+	empty.ValidateOnly = true
+	for _, want := range []string{"201", "200"} {
+		o, log = e.run(c, empty)
+		if got := string(o.Line()); got != `{"outcome":"validated","import_id":"imp-3","state":"validated","control_totals":{}}`+"\n" || len(log) == 0 || !strings.HasSuffix(log[0], want) {
+			t.Errorf("an empty validation, create %s: %s %v", want, got, log)
+		}
+	}
 	if e.st.Published(tenant, src) != 0 {
 		t.Error("a validation published")
 	}
@@ -746,10 +754,11 @@ func TestRetries(t *testing.T) {
 		{"manifest", "PUT", man(1)}, {"create", "POST", creates}, {"part", "PUT", part("imp-1", 1)},
 		{"commit", "POST", commit("imp-1")}, {"GET", "GET", get("imp-1")}, {"replay", "POST", replay("imp-1")},
 	} {
-		for _, st := range []int{400, 401, 404, 405, 500, 503, 0} {
+		for _, st := range []int{400, 401, 404, 405, 500, 503, 0, 302, 307} {
 			t.Run(fmt.Sprintf("%s %d", req.name, st), func(t *testing.T) {
 				e := newEnv(t)
-				k := pulsustest.Knobs{Inject: []pulsustest.Inject{{Match: pulsustest.Match{Method: req.method, Path: req.path}, Status: st}}}
+				k := pulsustest.Knobs{Inject: []pulsustest.Inject{{Match: pulsustest.Match{Method: req.method, Path: req.path}, Status: st,
+					Header: map[string]string{"Location": "/redirected"}}}}
 				if req.name == "replay" {
 					k.LoadFailures = 1
 				}
@@ -761,6 +770,9 @@ func TestRetries(t *testing.T) {
 				}
 				if s := e.clock.Sleeps(); fmt.Sprint(s) != "[1s 2s 4s 8s]" {
 					t.Errorf("sleeps %v", s)
+				}
+				if slices.ContainsFunc(log, func(l string) bool { return strings.Contains(l, "/redirected") }) {
+					t.Errorf("a redirect followed: %v", log)
 				}
 			})
 		}
@@ -842,6 +854,13 @@ func TestTimeouts(t *testing.T) {
 		if n := count(log, "POST "+creates+" "); n != 5 {
 			t.Errorf("%d creates", n)
 		}
+	})
+	t.Run("a status-only answer is acted on without its body", func(t *testing.T) {
+		e := newEnv(t)
+		e.st.SetKnobs(pulsustest.Knobs{Stall: []pulsustest.Match{match("PUT", part("imp-1", 1)), match("PUT", man(1)), match("POST", commit("imp-1"))}})
+		o, log := e.run(e.client(func(c *Config) { c.BodyTimeout = 50 * time.Millisecond }), e.delivery(push5, 2, seqD02, e.m1))
+		wantOutcome(t, o, Published, 0)
+		eq(t, "requests", log, published("imp-1", 201))
 	})
 	t.Run("a trickled body is read", func(t *testing.T) {
 		e := newEnv(t)
@@ -943,6 +962,87 @@ func TestHeldWalk(t *testing.T) {
 	})
 	if err != nil || fmt.Sprint(sent) != "[4999999 5000000]" {
 		t.Errorf("sent %v, %v", sent, err)
+	}
+	dir := t.TempDir()
+	collect := func(answer string) ([]uint64, error) {
+		var sent []uint64
+		err := WalkHeld(strings.NewReader(answer), parquet.OS, dir, 3, func(n uint64) error { sent = append(sent, n); return nil })
+		return sent, err
+	}
+	if s, err := collect(`{"state":"receiving","parts_held":[1,2]}`); err != nil || fmt.Sprint(s) != "[3]" {
+		t.Errorf("held [1 2]: %v %v", s, err)
+	}
+	if s, err := collect(`{"state":"receiving"}`); err != nil || fmt.Sprint(s) != "[1 2 3]" {
+		t.Errorf("an answer without parts_held, in the same directory: %v %v", s, err)
+	}
+}
+
+// failFS fails one operation on the held file.
+type failFS struct {
+	parquet.FS
+	op string // create, write or read
+}
+
+type failFile struct {
+	parquet.File
+	op string
+}
+
+func (f failFile) Write(p []byte) (int, error) {
+	if f.op == "write" {
+		return 0, fmt.Errorf("write refused")
+	}
+	return f.File.Write(p)
+}
+
+func (f failFile) Read(p []byte) (int, error) {
+	if f.op == "read" {
+		return 0, fmt.Errorf("read refused")
+	}
+	return f.File.Read(p)
+}
+
+func (f failFS) Create(name string) (parquet.File, error) {
+	if filepath.Base(name) != "held" {
+		return f.FS.Create(name)
+	}
+	if f.op == "create" {
+		return nil, fmt.Errorf("create refused")
+	}
+	file, err := f.FS.Create(name)
+	return failFile{file, f.op}, err
+}
+
+func (f failFS) Open(name string) (parquet.File, error) {
+	file, err := f.FS.Open(name)
+	if err != nil || filepath.Base(name) != "held" {
+		return file, err
+	}
+	return failFile{file, f.op}, nil
+}
+
+// TestLocalErrors: a failure on this machine is an error outcome (exit 3), never retried and never a resend of held parts.
+func TestLocalErrors(t *testing.T) {
+	t.Run("a malformed destination", func(t *testing.T) {
+		e := newEnv(t)
+		o, log := e.run(e.client(func(c *Config) { c.URL = "http://bad host" }), e.delivery(push5, 2, seqD02, e.m1))
+		wantOutcome(t, o, Error, 3)
+		eq(t, "requests", log, nil)
+	})
+	for _, op := range []string{"create", "write", "read"} {
+		t.Run("the held parts file: "+op, func(t *testing.T) {
+			e := newEnv(t)
+			d := e.delivery(push5, 2, seqD02, e.m1)
+			e.registerRaw(e.m1)
+			e.rawUpload(d, idD02, 1, seqD02, false)
+			e.st.ForgetPart("imp-1", 2)
+			e.st.ForgetPart("imp-1", 3)
+			e.skip()
+			d.Parts.FS = failFS{FS: parquet.OS, op: op}
+			o, log := e.run(e.client(), d)
+			wantOutcome(t, o, Error, 3)
+			eq(t, "requests", log, []string{L("PUT", man(1), 200), L("POST", creates, 200)})
+		})
 	}
 }
 
@@ -1049,6 +1149,13 @@ func TestCommitMissingParts(t *testing.T) {
 		wantOutcome(t, o, Published, 0)
 		eq(t, "requests", log, append(slices.Clone(full[:5]), resume...))
 	})
+	t.Run("a 409 whose body is cut short", func(t *testing.T) {
+		e := newEnv(t)
+		e.st.SetKnobs(pulsustest.Knobs{Forget: []pulsustest.Forget{{Part: 2}}, Stall: []pulsustest.Match{{Method: "POST", Path: commit("imp-1"), Times: 1}}})
+		o, log := e.run(e.client(func(c *Config) { c.BodyTimeout = 50 * time.Millisecond }), e.delivery(push5, 2, seqD02, e.m1))
+		wantOutcome(t, o, Published, 0)
+		eq(t, "requests", log, append(slices.Clone(full[:5]), resume...))
+	})
 	t.Run("part 2 forgotten on every receipt", func(t *testing.T) {
 		e := newEnv(t)
 		e.st.SetKnobs(pulsustest.Knobs{Forget: []pulsustest.Forget{{Part: 2, Every: true}}})
@@ -1081,11 +1188,17 @@ func TestPartConflict(t *testing.T) {
 	}
 }
 
-func TestEmptyDelivery(t *testing.T) {
-	e := newEnv(t)
+// headerOnly is push5.csv's header alone.
+func headerOnly(t *testing.T) string {
 	head, _ := os.ReadFile(push5)
 	p := filepath.Join(t.TempDir(), "empty.csv")
 	os.WriteFile(p, head[:bytes.IndexByte(head, '\n')+1], 0o600)
+	return p
+}
+
+func TestEmptyDelivery(t *testing.T) {
+	e := newEnv(t)
+	p := headerOnly(t)
 	var create []byte
 	e.st.SetKnobs(pulsustest.Knobs{After: func(q pulsustest.Request) {
 		if q.Path == creates {

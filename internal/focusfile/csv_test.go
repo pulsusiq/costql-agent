@@ -57,6 +57,14 @@ func write(t *testing.T, body string) string {
 }
 
 func TestCSVValues(t *testing.T) {
+	r0, err := Open(write(t, "\ufeff\"ChargePeriodStart\",BilledCost\n2026-11-15T10:00:00Z,1\n"))
+	if err != nil {
+		t.Fatalf("a quoted first header after a byte-order mark: %v", err)
+	}
+	if c := r0.Columns(); len(c) != 2 || c[1].Name != "ChargePeriodStart" {
+		t.Errorf("columns %+v", c)
+	}
+	r0.Close()
 	r, err := Open(write(t, "\ufeffChargePeriodStart,BilledCost,x_A\n2026-11-15T10:00:00.5Z,,\n"))
 	if err != nil {
 		t.Fatal(err)

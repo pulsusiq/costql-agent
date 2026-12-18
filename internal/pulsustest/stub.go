@@ -50,6 +50,7 @@ type Inject struct {
 	Match
 	Status int
 	Body   []byte
+	Header map[string]string
 }
 
 // Delay holds a matching answer this long before its headers.
@@ -374,7 +375,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	for i := range s.knobs.Inject {
 		in := &s.knobs.Inject[i]
 		if s.matches(&in.Match, r.Method, r.URL.Path) {
-			a, injected = answer{status: in.Status, body: in.Body, close: in.Status == 0}, true
+			a, injected = answer{status: in.Status, header: in.Header, body: in.Body, close: in.Status == 0}, true
 			break
 		}
 	}
@@ -608,7 +609,12 @@ func (s *Server) manifest(so *source, vs string, body []byte) answer {
 	}
 }
 
+// cmpSeq compares element by element; a sequence against an unsequenced
+// active publication (no elements) is higher.
 func cmpSeq(a, b []uint64) int {
+	if len(a) != len(b) {
+		return 1
+	}
 	for i := range a {
 		if a[i] != b[i] {
 			if a[i] < b[i] {
@@ -695,16 +701,24 @@ func (s *Server) record(im *imp) {
 	s.byID[im.id] = im
 }
 
+// wireImport is an import answer: every field of plan §3 in every answer.
 type wireImport struct {
-	ImportID       string            `json:"import_id,omitempty"`
+	ImportID       string            `json:"import_id"`
 	State          string            `json:"state"`
 	RowsPerPart    uint64            `json:"rows_per_part"`
 	PartsHeld      []int             `json:"parts_held"`
-	Reason         string            `json:"reason,omitempty"`
-	ActiveSequence *json.RawMessage  `json:"active_sequence,omitempty"`
-	Failures       []Failure         `json:"failures,omitempty"`
-	ReplayEligible bool              `json:"replay_eligible,omitempty"`
-	ControlTotals  map[string]Totals `json:"control_totals,omitempty"`
+	Reason         *string           `json:"reason"`
+	ActiveSequence *json.RawMessage  `json:"active_sequence"`
+	Failures       []Failure         `json:"failures"`
+	ReplayEligible bool              `json:"replay_eligible"`
+	ControlTotals  map[string]Totals `json:"control_totals"` // null until step 3 has computed them
+}
+
+func reasonOf(r string) *string {
+	if r == "" {
+		return nil
+	}
+	return &r
 }
 
 func activeSeq(so *source, dataset string, scope []string) *json.RawMessage {
@@ -716,20 +730,18 @@ func activeSeq(so *source, dataset string, scope []string) *json.RawMessage {
 }
 
 func importAnswer(status int, im *imp) answer {
-	w := wireImport{ImportID: im.id, State: im.state, RowsPerPart: im.c.RowsPerPart, PartsHeld: im.held(), Reason: im.reason,
-		Failures: im.failures, ReplayEligible: im.replayEligible && im.state == "failed"}
-	if im.state == "quarantined" {
-		w.ActiveSequence = activeSeq(im.src, im.c.Dataset, im.c.Scope)
-	}
-	if im.state == "validated" || im.state == "published" || im.state == "superseded" {
-		w.ControlTotals = im.totals
+	w := wireImport{ImportID: im.id, State: im.state, RowsPerPart: im.c.RowsPerPart, PartsHeld: im.held(), Reason: reasonOf(im.reason),
+		ActiveSequence: activeSeq(im.src, im.c.Dataset, im.c.Scope), Failures: im.failures,
+		ReplayEligible: im.replayEligible && im.state == "failed", ControlTotals: im.totals}
+	if w.Failures == nil {
+		w.Failures = []Failure{}
 	}
 	b, _ := json.Marshal(w)
 	return answer{status: status, body: b}
 }
 
 func quarantineAnswer(so *source, c *createReq, reason string) answer {
-	b, _ := json.Marshal(wireImport{State: "quarantined", PartsHeld: []int{}, Reason: reason, ActiveSequence: activeSeq(so, c.Dataset, c.Scope)})
+	b, _ := json.Marshal(wireImport{State: "quarantined", PartsHeld: []int{}, Reason: reasonOf(reason), ActiveSequence: activeSeq(so, c.Dataset, c.Scope), Failures: []Failure{}})
 	return answer{status: 409, body: b}
 }
 
