@@ -1,0 +1,35 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: gofmt
+        run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
+      - name: vet
+        run: go vet ./...
+      - name: build
+        run: go build ./...
+      - name: test
+        run: go test -race ./...
+      - name: memory
+        run: go test -count=1 -run '^TestPushMemoryFlat$' ./cmd/costql-agent/
+      - name: generated FOCUS columns
+        run: |
+          git clone --quiet --depth 1 --branch v1.5 https://github.com/FinOps-Open-Cost-and-Usage-Spec/FOCUS_Spec.git "$RUNNER_TEMP/focus"
+          test "$(git -C "$RUNNER_TEMP/focus" rev-parse HEAD)" = 09d09ab07fbbb098eea09452222154c5d14eb407
+          go run ./internal/focus/gen -spec "$RUNNER_TEMP/focus" -out internal/focus/columns_gen.go
+          git diff --exit-code internal/focus/columns_gen.go
