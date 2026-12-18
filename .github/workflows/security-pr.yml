@@ -23,7 +23,7 @@ jobs:
       - run: ci/security/install-tools.sh gitleaks zizmor actionlint hadolint golangci-lint
       - env: { GOBIN: "${{ runner.temp }}/bin" }
         run: |
-          go install golang.org/x/vuln/cmd/govulncheck@v1.1.4
+          go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
           go install github.com/google/go-licenses/v2@v2.0.1
       - name: Each gate fails on its planted input
         run: ci/security/self_test.sh
