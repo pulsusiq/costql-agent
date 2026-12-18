@@ -35,7 +35,7 @@ expect accepted-in-force pass "" -- bash -c "cd '$tmp/vuln' && '$tmp/live/ci/sec
 expect accepted-expired fail GO-2022-1059 -- bash -c "cd '$tmp/vuln' && '$tmp/expired/ci/security/go-gates.sh' vuln amd64"
 # Go licences: a dependency whose licence is GPL-2.0
 mkdir -p "$tmp/gpl"; printf 'module example.com/gpl\n\ngo 1.22\n' > "$tmp/gpl/go.mod"; printf 'package gpl\n\nfunc F() int { return 1 }\n' > "$tmp/gpl/gpl.go"
-curl -sSfL https://www.gnu.org/licenses/old-licenses/gpl-2.0.txt -o "$tmp/gpl/LICENSE"
+cp "$repo/ci/security/fixtures/GPL-2.0.txt" "$tmp/gpl/LICENSE"   # the GPL-2.0 text, kept here so the case needs no network
 module "$tmp/lic" 'package main
 import ("fmt"; "example.com/gpl")
 func main() { fmt.Println(gpl.F()) }' 'require example.com/gpl v0.0.0' 'replace example.com/gpl => ../gpl'
