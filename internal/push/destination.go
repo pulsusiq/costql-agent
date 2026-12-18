@@ -3,6 +3,7 @@ package push
 import (
 	"errors"
 	"net/url"
+	"strconv"
 	"strings"
 )
 
@@ -23,8 +24,15 @@ func ParseDestination(s string) (Destination, error) {
 		u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.Contains(s, "#") {
 		return Destination{}, ErrDestination
 	}
-	u.Path, u.RawPath = strings.TrimRight(u.Path, "/"), strings.TrimRight(u.RawPath, "/")
-	return Destination{base: u.String()}, nil
+	if p := u.Port(); p != "" {
+		if n, err := strconv.Atoi(p); err != nil || n < 1 || n > 65535 {
+			return Destination{}, ErrDestination
+		}
+	}
+	// The prefix as written, escapes kept (an encoded slash is data), without its trailing slashes.
+	prefix := strings.TrimRight(u.EscapedPath(), "/")
+	u.Path, u.RawPath = "", ""
+	return Destination{base: u.String() + prefix}, nil
 }
 
 // URL is the request URL of an endpoint path, which begins with "/api/" and

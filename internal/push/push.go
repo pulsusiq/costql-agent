@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/pulsusiq/costql-agent/internal/focus"
@@ -221,15 +222,25 @@ func (c *Client) do(ctx context.Context, r request) (answer, error) {
 // localBody is a request body read from a local file; it keeps the file's read error apart from the network's.
 type localBody struct {
 	r   io.ReadCloser
+	mu  sync.Mutex // the transport reads on its own goroutine, which can outlast the answer
 	err error
 }
 
 func (b *localBody) Read(p []byte) (int, error) {
 	n, err := b.r.Read(p)
 	if err != nil && err != io.EOF {
+		b.mu.Lock()
 		b.err = err
+		b.mu.Unlock()
 	}
 	return n, err
+}
+
+// failed is the file's read error, if it has had one.
+func (b *localBody) failed() error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.err
 }
 
 func (b *localBody) Close() error { return b.r.Close() }
@@ -291,11 +302,11 @@ func (c *Client) try(ctx context.Context, r request, lost bool) (a answer, acted
 		req.Header.Set(h[0], h[1])
 	}
 	resp, err := c.http.Do(req)
-	if body != nil && body.err != nil {
+	if body != nil && body.failed() != nil {
 		if resp != nil {
 			resp.Body.Close()
 		}
-		return answer{}, false, false, local(body.err) // the request's own file failed, not the network
+		return answer{}, false, false, local(body.failed()) // the request's own file failed, not the network
 	}
 	if err != nil {
 		return answer{}, false, false, nil
@@ -512,35 +523,58 @@ func (p *pushRun) receive(ctx context.Context, im importView) (Outcome, bool) {
 
 var errStop = errors.New("stop")
 
-// poll is step 4: a GET now, and each later one PollEvery after the previous
-// answer, a GET's or a replay's (A14, A15), while the deadline poll_timeout
-// from its start has not passed; a replay-eligible failure is replayed.
-func (p *pushRun) poll(ctx context.Context, replayFirst bool) Outcome {
+// schedule is the one owner of when step 4's next GET is sent. A14: GETs
+// keep a fixed PollEvery schedule. A15: after a replay, whoever asked for it,
+// the next GET is PollEvery after the replay's answer, and the fixed schedule
+// goes on from there.
+type schedule struct {
+	clock Clock
+	from  time.Time // the time of GET 0 of the fixed schedule now running
+	k     int       // the GETs sent on it
+}
+
+func newSchedule(c Clock) *schedule { return &schedule{clock: c, from: c.Now()} }
+
+// next is when the next GET is due.
+func (s *schedule) next() time.Time { return s.from.Add(time.Duration(s.k) * PollEvery) }
+
+// sent records the GET sent at next.
+func (s *schedule) sent() { s.k++ }
+
+// replayed starts the schedule again PollEvery after a replay's answer, now.
+func (s *schedule) replayed() { s.from, s.k = s.clock.Now().Add(PollEvery), 0 }
+
+// poll is step 4: GETs on the schedule while poll_timeout from its start has
+// not passed, replaying a replay-eligible failure. replay is the create's
+// answer asking for a replay first (A8); a GET's is the same request (A15).
+func (p *pushRun) poll(ctx context.Context, replay bool) Outcome {
 	c := p.c
 	clock := c.cfg.Clock
+	sched := newSchedule(clock)
 	deadline := clock.Now().Add(c.cfg.PollTimeout)
 	pctx, cancel := clock.WithDeadline(ctx, deadline)
 	defer cancel()
-	sendReplay := func() error {
-		a, err := c.do(pctx, request{method: http.MethodPost, path: "/api/v1/cost/imports/" + segment(p.importID) + "/replay", acted: []int{202}, actedAfter: []int{409}})
-		if err == nil {
+	for {
+		if replay {
+			a, err := c.do(pctx, request{method: http.MethodPost, path: "/api/v1/cost/imports/" + segment(p.importID) + "/replay", acted: []int{202}, actedAfter: []int{409}})
+			if err != nil {
+				return p.ended(err)
+			}
 			c.log.Info("replay", "import_id", p.importID, "status", a.status)
+			sched.replayed()
 		}
-		return err
-	}
-	if replayFirst {
-		if err := sendReplay(); err != nil {
-			return p.ended(err)
+		at := sched.next()
+		if at.After(deadline) {
+			return p.retryable() // the next GET would come after poll_timeout (A19)
 		}
-		if clock.Sleep(pctx, PollEvery) != nil {
+		if d := at.Sub(clock.Now()); d > 0 && clock.Sleep(pctx, d) != nil {
 			return p.retryable()
 		}
-	}
-	for {
 		a, err := c.do(pctx, request{method: http.MethodGet, path: "/api/v1/cost/imports/" + segment(p.importID), acted: []int{200}, decode: true, importID: p.importID})
 		if err != nil {
 			return p.ended(err)
 		}
+		sched.sent()
 		im := a.imp
 		if im.State != p.state {
 			c.log.Info("state", "import_id", p.importID, "state", im.State)
@@ -551,16 +585,9 @@ func (p *pushRun) poll(ctx context.Context, replayFirst bool) Outcome {
 			return o
 		}
 		if !clock.Now().Before(deadline) {
-			return p.retryable()
+			return p.retryable() // not final at poll_timeout, a replay-eligible failure included (A19)
 		}
-		if n == toReplay {
-			if err := sendReplay(); err != nil {
-				return p.ended(err)
-			}
-		}
-		if clock.Sleep(pctx, PollEvery) != nil {
-			return p.retryable()
-		}
+		replay = n == toReplay
 	}
 }
 
