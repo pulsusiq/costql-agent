@@ -198,86 +198,189 @@ func TestOutputAndLogs(t *testing.T) {
 	f.spoolEmpty("after")
 }
 
+// wantLocalError is Table A's local row: exit 3, stdout {"outcome":"error"}, no request, and the input event then outcome on stderr.
+func wantLocalError(t *testing.T, r result) {
+	t.Helper()
+	if r.code != 3 || r.stdout != `{"outcome":"error"}`+"\n" || len(r.requests) != 0 {
+		t.Errorf("exit %d stdout %q requests %v", r.code, r.stdout, r.requests)
+	}
+	var msgs []string
+	for _, l := range strings.Split(strings.TrimSpace(r.stderr), "\n") {
+		var m struct{ Msg string }
+		if json.Unmarshal([]byte(l), &m) == nil && m.Msg != "" {
+			msgs = append(msgs, m.Msg)
+		}
+	}
+	if len(msgs) < 2 || msgs[len(msgs)-2] != "input" || msgs[len(msgs)-1] != "outcome" {
+		t.Errorf("events %v, want ... input, outcome", msgs)
+	}
+}
+
+// TestFlags pins Table A's rows before the first request: flags, the configuration, the password file, the manifest and the input file.
 func TestFlags(t *testing.T) {
 	f := newFixture(t)
-	txt := filepath.Join(f.dir, "push5.txt")
+	file := func(name, body string) string {
+		p := filepath.Join(f.dir, name)
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	dir := func(name string) string {
+		p := filepath.Join(f.dir, name)
+		os.MkdirAll(p, 0o700)
+		return p
+	}
 	b, _ := os.ReadFile(push5)
-	os.WriteFile(txt, b, 0o600)
-	file := filepath.Join(f.dir, "spoolfile")
-	os.WriteFile(file, nil, 0o600)
-	cfgFile := f.cfg
+	txt := file("push5.txt", string(b))
+	set := func(args []string, flag, v string) []string {
+		a := slices.Clone(args)
+		a[slices.Index(a, flag)+1] = v
+		return a
+	}
 	drop := func(args []string, flag string) []string {
 		i := slices.Index(args, flag)
 		return slices.Delete(slices.Clone(args), i, i+2)
 	}
+	cfg := func(body string) string {
+		return file(fmt.Sprintf("cfg-%d.yaml", len(body)), body)
+	}
+	good := fmt.Sprintf("pulsusdb: {url: %q, tenant: acme}\nspool_dir: %q\n", f.url, f.spool)
+	base := f.args()
 	cases := []struct {
 		name string
 		args []string
 	}{
-		{"no --manifest", append(drop(f.args(), "--manifest"), push5)},
-		{"no --scope", append(drop(f.args(), "--scope"), push5)},
-		{"no --sequence", append(drop(f.args(), "--sequence"), push5)},
-		{"a file not .csv", f.args(txt)},
+		{"an unknown flag", append(append(slices.Clone(base), "--bogus"), push5)},
+		{"no --config", append(drop(base, "--config"), push5)},
+		{"no --source", append(drop(base, "--source"), push5)},
+		{"no --manifest", append(drop(base, "--manifest"), push5)},
+		{"no --scope", append(drop(base, "--scope"), push5)},
+		{"no --sequence", append(drop(base, "--sequence"), push5)},
+		{"no file", base},
+		{"two files", append(slices.Clone(base), push5, push5)},
+		{"--sequence not integers", append(set(base, "--sequence", "1,x,4200"), push5)},
+		{"a negative --sequence element", append(set(base, "--sequence", "1,-1,4200"), push5)},
+		{"no subcommand", []string{}},
+		{"another subcommand", []string{"pull"}},
+		{"the configuration absent", append(set(base, "--config", filepath.Join(f.dir, "absent.yaml")), push5)},
+		{"the configuration unreadable after open", append(set(base, "--config", dir("cfgdir")), push5)},
+		{"the configuration not YAML", append(set(base, "--config", cfg("pulsusdb: [")), push5)},
+		{"the configuration with an unknown key", append(set(base, "--config", cfg(good+"bogus: 1\n")), push5)},
+		{"a malformed destination", append(set(base, "--config", cfg("pulsusdb: {url: \"http://[::1\", tenant: acme}\n")), push5)},
+		{"a destination of only a port", append(set(base, "--config", cfg("pulsusdb: {url: \"http://:9000\", tenant: acme}\n")), push5)},
+		{"the password file unreadable after open", append(set(base, "--config", cfg(strings.Replace(good, "tenant: acme}", "tenant: acme, password_file: "+dir("pwdir")+"}", 1))), push5)},
+		{"the manifest absent", append(set(base, "--manifest", filepath.Join(f.dir, "absent.json")), push5)},
+		{"the manifest unreadable after open", append(set(base, "--manifest", dir("mdir")), push5)},
+		{"the manifest not JSON", append(set(base, "--manifest", file("bad.json", "{")), push5)},
+		{"the manifest without a mapping_version", append(set(base, "--manifest", file("nov.json", "{}")), push5)},
+		{"a file not .csv", append(slices.Clone(base), txt)},
+		{"the file absent", append(slices.Clone(base), filepath.Join(f.dir, "absent.csv"))},
+		{"the file unreadable after open", append(slices.Clone(base), dir("x.csv"))},
+		{"a header error", append(slices.Clone(base), file("hdr.csv", "BilledCost,Foo\n1,2\n"))},
+		{"a value error", append(slices.Clone(base), file("val.csv", "BilledCost\n1.0000000000001\n"))},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			r := f.run(context.Background(), f.env(nil, nil), c.args)
-			if r.code != 3 || r.stdout != `{"outcome":"error"}`+"\n" || len(r.requests) != 0 {
-				t.Errorf("exit %d stdout %q requests %v", r.code, r.stdout, r.requests)
-			}
+			wantLocalError(t, f.run(context.Background(), f.env(nil, nil), c.args))
 		})
 	}
-	t.Run("a malformed destination", func(t *testing.T) {
-		bad := filepath.Join(f.dir, "bad.yaml")
-		os.WriteFile(bad, []byte("pulsusdb: {url: \"http://[::1\", tenant: acme}\n"), 0o600)
-		args := f.args(push5)
-		args[slices.Index(args, "--config")+1] = bad
-		r := f.run(context.Background(), f.env(nil, nil), args)
-		if r.code != 3 || r.stdout != `{"outcome":"error"}`+"\n" || len(r.requests) != 0 {
-			t.Errorf("exit %d stdout %q requests %v", r.code, r.stdout, r.requests)
-		}
+	t.Run("the password file absent, plainly", func(t *testing.T) {
+		args := append(set(base, "--config", cfg(strings.Replace(good, "tenant: acme}", "tenant: acme, password_file: "+filepath.Join(f.dir, "nopw")+"}", 1))), push5)
+		wantLocalError(t, f.run(context.Background(), f.env(nil, nil), args))
 	})
-	t.Run("spool_dir a regular file", func(t *testing.T) {
-		f.spool = file
-		f.cfg = f.config(2)
-		defer func() { f.cfg = cfgFile }()
-		r := f.push(push5)
-		if r.code != 3 || r.stdout != `{"outcome":"error"}`+"\n" || len(r.requests) != 0 {
-			t.Errorf("exit %d stdout %q requests %v", r.code, r.stdout, r.requests)
+	t.Run("a read error in the middle of the file", func(t *testing.T) {
+		e := f.env(nil, nil)
+		e.open = func(string) (focusfile.Reader, error) {
+			return focusfile.NewCSV(io.NopCloser(&failingReader{r: strings.NewReader(string(b)), after: 400}))
 		}
+		wantLocalError(t, f.run(context.Background(), e, f.args(push5)))
 	})
 }
 
-// failFS fails one operation on part 2.
+// failingReader fails once after bytes.
+type failingReader struct {
+	r     io.Reader
+	after int
+}
+
+func (f *failingReader) Read(p []byte) (int, error) {
+	if f.after <= 0 {
+		return 0, errors.New("read refused")
+	}
+	if len(p) > f.after {
+		p = p[:f.after]
+	}
+	n, err := f.r.Read(p)
+	f.after -= n
+	return n, err
+}
+
+// failFS fails one operation on part 2's file or its descriptor, or on the spool directory.
 type failFS struct {
 	parquet.FS
-	op      string // create, sync or rename
+	op      string // mkdirall, mkdirtemp, create, write, sync, close, rename, descriptor create, descriptor write, descriptor close
 	mu      sync.Mutex
 	renamed []string
 }
 
 type failFile struct {
 	parquet.File
-	fail bool
+	op string
+}
+
+func (f *failFile) Write(p []byte) (int, error) {
+	if f.op == "write" || f.op == "descriptor write" {
+		return 0, errors.New("write refused")
+	}
+	return f.File.Write(p)
 }
 
 func (f *failFile) Sync() error {
-	if f.fail {
+	if f.op == "sync" {
 		return errors.New("sync refused")
 	}
 	return f.File.Sync()
 }
 
+func (f *failFile) Close() error {
+	err := f.File.Close()
+	if f.op == "close" || f.op == "descriptor close" {
+		return errors.New("close refused")
+	}
+	return err
+}
+
+func (f *failFS) MkdirAll(p string, m os.FileMode) error {
+	if f.op == "mkdirall" {
+		return errors.New("mkdir refused")
+	}
+	return f.FS.MkdirAll(p, m)
+}
+
+func (f *failFS) MkdirTemp(d, p string) (string, error) {
+	if f.op == "mkdirtemp" {
+		return "", errors.New("mkdirtemp refused")
+	}
+	return f.FS.MkdirTemp(d, p)
+}
+
 func (f *failFS) Create(name string) (parquet.File, error) {
-	part2 := filepath.Base(name) == "part-2.tmp"
-	if part2 && f.op == "create" {
+	base := filepath.Base(name)
+	op := ""
+	switch {
+	case base == "part-2.tmp" && f.op == "create", base == "part-2.sha256" && f.op == "descriptor create":
 		return nil, errors.New("create refused")
+	case base == "part-2.tmp" && (f.op == "write" || f.op == "sync" || f.op == "close"):
+		op = f.op
+	case base == "part-2.sha256" && (f.op == "descriptor write" || f.op == "descriptor close"):
+		op = f.op
 	}
 	file, err := f.FS.Create(name)
 	if err != nil {
 		return nil, err
 	}
-	return &failFile{File: file, fail: part2 && f.op == "sync"}, nil
+	return &failFile{File: file, op: op}, nil
 }
 
 func (f *failFS) Rename(o, n string) error {
@@ -290,17 +393,15 @@ func (f *failFS) Rename(o, n string) error {
 	return f.FS.Rename(o, n)
 }
 
+// TestSpoolError pins Table A's spool rows: every file operation of the spool, each exit 3 with the input event.
 func TestSpoolError(t *testing.T) {
-	for _, op := range []string{"create", "sync", "rename"} {
+	for _, op := range []string{"mkdirall", "mkdirtemp", "create", "write", "sync", "close", "rename", "descriptor create", "descriptor write", "descriptor close"} {
 		t.Run(op, func(t *testing.T) {
 			f := newFixture(t)
 			ffs := &failFS{FS: parquet.OS, op: op}
 			e := f.env(nil, nil)
 			e.fs = ffs
-			r := f.run(context.Background(), e, f.args(push5))
-			if r.code != 3 || r.stdout != `{"outcome":"error"}`+"\n" || len(r.requests) != 0 {
-				t.Errorf("exit %d stdout %q requests %v", r.code, r.stdout, r.requests)
-			}
+			wantLocalError(t, f.run(context.Background(), e, f.args(push5)))
 			if op == "sync" && slices.Contains(ffs.renamed, "part-2.tmp") {
 				t.Error("part 2 renamed after its sync failed")
 			}

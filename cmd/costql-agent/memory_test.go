@@ -162,7 +162,7 @@ func TestPushMemoryFlat(t *testing.T) {
 		cmd.Wait()
 		kib, _ := readHWM(t, hwm)
 		line := strings.TrimSpace(out.String())
-		t.Logf("%d rows: VmHWM %d KiB, %.80s", rows, kib, line)
+		t.Logf("%d rows, %s: VmHWM %d KiB, %.80s", rows, filepath.Base(f.cfg), kib, line)
 		return kib, out.String()
 	}
 	small, out := run(50000, pulsustest.Knobs{}, "1,1,50000")
@@ -176,11 +176,26 @@ func TestPushMemoryFlat(t *testing.T) {
 	if large > 65536 || large > small+8192 {
 		t.Errorf("VmHWM 50,000 rows %d KiB, 800,000 rows %d KiB", small, large)
 	}
+	// Across parts: 25,000 rows a part, 2 parts and 32, so nothing carried from part to part goes unmeasured.
+	defaultCfg := f.cfg
+	f.cfg = f.config(25000)
+	smallParts, out := run(50000, pulsustest.Knobs{}, "1,3,50000")
+	if !strings.HasPrefix(out, `{"outcome":"published"`) {
+		t.Fatalf("50,000 rows in 2 parts: %s", out)
+	}
+	largeParts, out := run(800000, pulsustest.Knobs{}, "1,4,800000")
+	if !strings.HasPrefix(out, `{"outcome":"published"`) {
+		t.Fatalf("800,000 rows in 32 parts: %s", out)
+	}
+	if largeParts > 65536 || largeParts > smallParts+8192 {
+		t.Errorf("VmHWM at 25,000 rows a part: 2 parts %d KiB, 32 parts %d KiB", smallParts, largeParts)
+	}
+	f.cfg = defaultCfg
 	fails := make([]pulsustest.Failure, 2000000)
 	for i := range fails {
 		fails[i] = pulsustest.Failure{RowOrdinal: uint64(i + 1), Column: "BilledCost", Check: "non_null"}
 	}
-	failed, out := run(50000, pulsustest.Knobs{Failures: fails}, "1,3,50000")
+	failed, out := run(50000, pulsustest.Knobs{Failures: fails}, "1,5,50000")
 	fails = nil
 	if !strings.HasPrefix(out, `{"outcome":"failed"`) || !strings.Contains(out, `"failures_total":2000000`) {
 		t.Errorf("failures: %.300s", out)

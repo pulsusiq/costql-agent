@@ -635,6 +635,11 @@ func TestClassification(t *testing.T) {
 		}, want: []string{L("PUT", man(1), 200), L("POST", creates, 200)}, kind: Failed},
 		row{name: "A9 create 409", pre: func(e *env, _ *Delivery) { e.registerRaw(e.m1); higher(e) },
 			want: []string{L("PUT", man(1), 200), L("POST", creates, 409)}, kind: Failed},
+		row{name: "A9 create 409, a held ID with another hash, no import ID", pre: func(e *env, d *Delivery) {
+			e.registerRaw(e.m1)
+			other := e.delivery("../../testdata/v122.csv", 2, seqD02, e.m1)
+			e.rawUpload(other, idD02, 1, seqD02, false)
+		}, want: []string{L("PUT", man(1), 200), L("POST", creates, 409)}, kind: Failed},
 		row{name: "A10 part 200", want: full, kind: Published},
 		row{name: "A11 part 409", knobs: func(*env) pulsustest.Knobs {
 			return pulsustest.Knobs{Inject: []pulsustest.Inject{{Match: pulsustest.Match{Method: "PUT", Path: part("imp-1", 2)}, Status: 409}}}
@@ -706,7 +711,42 @@ func TestClassification(t *testing.T) {
 			code := map[Kind]int{Published: 0, Unchanged: 0, Validated: 0, Failed: 1, Retryable: 2}[r.kind]
 			wantOutcome(t, o, r.kind, code)
 			eq(t, "requests", log, r.want)
+			wantKeys(t, o)
 		})
+	}
+}
+
+// lineKeys are the keys of a stdout line, in order.
+func lineKeys(t *testing.T, line []byte) []string {
+	d := json.NewDecoder(bytes.NewReader(line))
+	d.Token()
+	var keys []string
+	for d.More() {
+		k, _ := d.Token()
+		keys = append(keys, k.(string))
+		var v json.RawMessage
+		d.Decode(&v)
+	}
+	return keys
+}
+
+// wantKeys pins Table C: every key of a kind, in every line of that kind.
+func wantKeys(t *testing.T, o Outcome) {
+	t.Helper()
+	want := map[Kind]string{
+		Published: "outcome import_id state", Unchanged: "outcome import_id state",
+		Validated: "outcome import_id state control_totals",
+		Failed:    "outcome import_id state reason active_sequence failures failures_total",
+		Error:     "outcome",
+	}[o.Kind]
+	if o.Kind == Retryable {
+		want = "outcome"
+		if o.ImportID != "" {
+			want = "outcome import_id"
+		}
+	}
+	if got := strings.Join(lineKeys(t, o.Line()), " "); got != want {
+		t.Errorf("%s line keys %q, want %q: %s", o.Kind, got, want, o.Line())
 	}
 }
 
@@ -750,6 +790,26 @@ func TestDroppedAnswer(t *testing.T) {
 }
 
 func TestRetries(t *testing.T) {
+	t.Run("an import answer that cannot be decoded", func(t *testing.T) {
+		e := newEnv(t)
+		e.st.SetKnobs(pulsustest.Knobs{Inject: []pulsustest.Inject{{Match: pulsustest.Match{Method: "POST", Path: creates}, Status: 200, Body: []byte(`{"state":`)}}})
+		o, log := e.run(e.client(), e.delivery(push5, 2, seqD02, e.m1))
+		wantOutcome(t, o, Retryable, 2)
+		if n := count(log, "POST "+creates+" 200"); n != 5 || fmt.Sprint(e.clock.Sleeps()) != "[1s 2s 4s 8s]" {
+			t.Errorf("%d creates, sleeps %v", n, e.clock.Sleeps())
+		}
+	})
+	t.Run("no listener", func(t *testing.T) {
+		e := newEnv(t)
+		hs := httptest.NewServer(http.NotFoundHandler())
+		u := hs.URL
+		hs.Close()
+		o, _ := e.run(e.client(func(c *Config) { c.URL = u }), e.delivery(push5, 2, seqD02, e.m1))
+		wantOutcome(t, o, Retryable, 2)
+		if fmt.Sprint(e.clock.Sleeps()) != "[1s 2s 4s 8s]" || !hasEvent(e.logs.String(), "retry") {
+			t.Errorf("sleeps %v", e.clock.Sleeps())
+		}
+	})
 	for _, req := range []struct{ name, method, path string }{
 		{"manifest", "PUT", man(1)}, {"create", "POST", creates}, {"part", "PUT", part("imp-1", 1)},
 		{"commit", "POST", commit("imp-1")}, {"GET", "GET", get("imp-1")}, {"replay", "POST", replay("imp-1")},
@@ -977,60 +1037,135 @@ func TestHeldWalk(t *testing.T) {
 	}
 }
 
-// failFS fails one operation on the held file.
+// failFS fails one operation on a local file of a push: part 1's file or descriptor, or the held parts file.
 type failFS struct {
 	parquet.FS
-	op string // create, write or read
+	op string
 }
 
 type failFile struct {
 	parquet.File
-	op string
+	op   string
+	data []byte // for "held short": the file's bytes, cut
 }
 
 func (f failFile) Write(p []byte) (int, error) {
-	if f.op == "write" {
+	if f.op == "held write" {
 		return 0, fmt.Errorf("write refused")
 	}
 	return f.File.Write(p)
 }
 
-func (f failFile) Read(p []byte) (int, error) {
-	if f.op == "read" {
+func (f failFile) Close() error {
+	err := f.File.Close()
+	if f.op == "held close" {
+		return fmt.Errorf("close refused")
+	}
+	return err
+}
+
+func (f *failFile) Read(p []byte) (int, error) {
+	switch f.op {
+	case "held read", "part read", "descriptor read":
 		return 0, fmt.Errorf("read refused")
+	case "held short":
+		if len(f.data) == 0 {
+			return 0, io.EOF
+		}
+		n := copy(p, f.data)
+		f.data = f.data[n:]
+		return n, nil
 	}
 	return f.File.Read(p)
 }
 
-func (f failFS) Create(name string) (parquet.File, error) {
-	if filepath.Base(name) != "held" {
-		return f.FS.Create(name)
+func (f *failFile) Stat() (os.FileInfo, error) {
+	if f.op == "part stat" {
+		return nil, fmt.Errorf("stat refused")
 	}
-	if f.op == "create" {
+	return f.File.Stat()
+}
+
+// which is the op a file of this base name fails, or "".
+func (f failFS) which(base string) string {
+	switch {
+	case base == "held" && strings.HasPrefix(f.op, "held "):
+	case base == "part-1.parquet" && strings.HasPrefix(f.op, "part "):
+	case base == "part-1.sha256" && strings.HasPrefix(f.op, "descriptor "):
+	default:
+		return ""
+	}
+	return f.op
+}
+
+func (f failFS) Create(name string) (parquet.File, error) {
+	op := f.which(filepath.Base(name))
+	if op == "held create" {
 		return nil, fmt.Errorf("create refused")
 	}
 	file, err := f.FS.Create(name)
-	return failFile{file, f.op}, err
+	if err != nil {
+		return nil, err
+	}
+	return &failFile{File: file, op: op}, nil
 }
 
 func (f failFS) Open(name string) (parquet.File, error) {
+	op := f.which(filepath.Base(name))
+	if op == "held open" || op == "part open" || op == "descriptor open" {
+		return nil, fmt.Errorf("open refused")
+	}
 	file, err := f.FS.Open(name)
-	if err != nil || filepath.Base(name) != "held" {
+	if err != nil {
 		return file, err
 	}
-	return failFile{file, f.op}, nil
+	ff := &failFile{File: file, op: op}
+	if op == "held short" {
+		b, _ := io.ReadAll(file)
+		ff.data = b[:len(b)-3]
+	}
+	return ff, nil
 }
 
-// TestLocalErrors: a failure on this machine is an error outcome (exit 3), never retried and never a resend of held parts.
+func (f failFS) Remove(name string) error {
+	if f.which(filepath.Base(name)) == "held remove" {
+		return fmt.Errorf("remove refused")
+	}
+	return f.FS.Remove(name)
+}
+
+// hasEvent reports whether a log holds an event of this name.
+func hasEvent(logs, msg string) bool {
+	for _, l := range strings.Split(logs, "\n") {
+		var m struct{ Msg string }
+		if json.Unmarshal([]byte(l), &m) == nil && m.Msg == msg {
+			return true
+		}
+	}
+	return false
+}
+
+// TestLocalErrors pins Table A's local rows of a push: each an error outcome
+// (exit 3) with the input event, never retried and never a resend of a held part.
 func TestLocalErrors(t *testing.T) {
-	t.Run("a malformed destination", func(t *testing.T) {
-		e := newEnv(t)
-		o, log := e.run(e.client(func(c *Config) { c.URL = "http://bad host" }), e.delivery(push5, 2, seqD02, e.m1))
+	check := func(t *testing.T, e *env, o Outcome) {
+		t.Helper()
 		wantOutcome(t, o, Error, 3)
-		eq(t, "requests", log, nil)
-	})
-	for _, op := range []string{"create", "write", "read"} {
-		t.Run("the held parts file: "+op, func(t *testing.T) {
+		if string(o.Line()) != `{"outcome":"error"}`+"\n" || !hasEvent(e.logs.String(), "input") {
+			t.Errorf("line %s, input event %v", o.Line(), hasEvent(e.logs.String(), "input"))
+		}
+	}
+	for _, u := range []string{"http://bad host", "http://:9000", "ftp://h", ""} {
+		t.Run("the destination "+u, func(t *testing.T) {
+			e := newEnv(t)
+			o, log := e.run(e.client(func(c *Config) { c.URL = u }), e.delivery(push5, 2, seqD02, e.m1))
+			check(t, e, o)
+			eq(t, "requests", log, nil)
+		})
+	}
+	// The held parts file: the create's answer holds [1]; nothing more may be sent.
+	for _, op := range []string{"held remove", "held create", "held write", "held close", "held open", "held read", "held short"} {
+		t.Run(op, func(t *testing.T) {
 			e := newEnv(t)
 			d := e.delivery(push5, 2, seqD02, e.m1)
 			e.registerRaw(e.m1)
@@ -1040,10 +1175,35 @@ func TestLocalErrors(t *testing.T) {
 			e.skip()
 			d.Parts.FS = failFS{FS: parquet.OS, op: op}
 			o, log := e.run(e.client(), d)
-			wantOutcome(t, o, Error, 3)
+			check(t, e, o)
 			eq(t, "requests", log, []string{L("PUT", man(1), 200), L("POST", creates, 200)})
 		})
 	}
+	// Part 1's file and descriptor: one try at most, never five.
+	for _, op := range []string{"part open", "part read", "part stat", "descriptor open", "descriptor read"} {
+		t.Run(op, func(t *testing.T) {
+			e := newEnv(t)
+			d := e.delivery(push5, 2, seqD02, e.m1)
+			d.Parts.FS = failFS{FS: parquet.OS, op: op}
+			o, log := e.run(e.client(), d)
+			check(t, e, o)
+			if n := count(log, "PUT "+part("imp-1", 1)); n > 1 || len(e.clock.Sleeps()) != 0 {
+				t.Errorf("%d tries of part 1, sleeps %v", n, e.clock.Sleeps())
+			}
+		})
+	}
+	t.Run("a respool that fails", func(t *testing.T) {
+		e := newEnv(t)
+		e.registerRaw(e.m1)
+		body := fmt.Sprintf(`{"delivery_id":%q,"dataset":"CostAndUsage","scope":["A","202611","2026-11-15"],"correction_style":"replacement","sequence":[1,1794758400000000,4200],"mapping_version":1,"focus_version":"1.5","format":"parquet","rows_per_part":1,"part_count":5,"row_count":5,"content_hash":%q,"control_totals":%s}`, idD02, hash5, totals5)
+		e.raw("POST", creates, []byte(body))
+		e.skip()
+		d := e.delivery(push5, 2, seqD02, e.m1)
+		d.Respool = func(context.Context, uint64) (*parquet.Spooled, error) { return nil, fmt.Errorf("respool refused") }
+		o, log := e.run(e.client(), d)
+		check(t, e, o)
+		eq(t, "requests", log, []string{L("PUT", man(1), 200), L("POST", creates, 200)})
+	})
 }
 
 func TestImportCheckFailed(t *testing.T) {
@@ -1216,3 +1376,106 @@ func TestEmptyDelivery(t *testing.T) {
 }
 
 var _ = http.MethodGet
+
+// TestDestinations pins Table B: every form of the base URL, accepted or
+// refused by the one parser, and the request URL a push sends.
+func TestDestinations(t *testing.T) {
+	const path = "/api/v1/cost/sources/gcp-main/imports"
+	for _, c := range []struct{ base, want string }{
+		{"https://p.example", "https://p.example" + path},
+		{"https://p.example/", "https://p.example" + path},
+		{"https://p.example///", "https://p.example" + path},
+		{"https://p.example/pulsus", "https://p.example/pulsus" + path},
+		{"https://p.example/pulsus/", "https://p.example/pulsus" + path},
+		{"https://p.example/pulsus//", "https://p.example/pulsus" + path},
+		{"http://p.example:9000", "http://p.example:9000" + path},
+		{"http://[::1]:9000/", "http://[::1]:9000" + path},
+		{"http://[2001:db8::1]", "http://[2001:db8::1]" + path},
+		{"HTTPS://P.example", "https://P.example" + path},
+		{"http://:9000", ""},
+		{"http://", ""},
+		{"https:///pulsus", ""},
+		{"http://agent:pw@p.example", ""},
+		{"http://agent@p.example", ""},
+		{"https://p.example/?x=1", ""},
+		{"https://p.example/?", ""},
+		{"https://p.example/#top", ""},
+		{"https://p.example/#", ""},
+		{"ftp://p.example", ""},
+		{"p.example:9000", ""},
+		{"p.example", ""},
+		{"https:p.example", ""},
+		{"http://[::1", ""},
+		{"", ""},
+	} {
+		d, err := ParseDestination(c.base)
+		switch {
+		case c.want == "" && err == nil:
+			t.Errorf("%q accepted: %s", c.base, d.URL(path))
+		case c.want != "" && err != nil:
+			t.Errorf("%q refused: %v", c.base, err)
+		case c.want != "" && d.URL(path) != c.want:
+			t.Errorf("%q: %s, want %s", c.base, d.URL(path), c.want)
+		}
+	}
+	// Each accepted form reaches PulsusDB: at its root and under a path prefix.
+	for _, c := range []struct{ prefix, suffix string }{{"", "/"}, {"", "//"}, {"/pulsus", ""}, {"/pulsus", "/"}} {
+		t.Run("base"+c.prefix+c.suffix, func(t *testing.T) {
+			e := newEnv(t)
+			var h http.Handler = e.st
+			if c.prefix != "" {
+				h = http.StripPrefix(c.prefix, e.st)
+			}
+			hs := httptest.NewServer(h)
+			defer hs.Close()
+			o, log := e.run(e.client(func(cfg *Config) { cfg.URL = hs.URL + c.prefix + c.suffix }), e.delivery(push5, 2, seqD02, e.m1))
+			wantOutcome(t, o, Published, 0)
+			eq(t, "requests", log, published("imp-1", 201))
+		})
+	}
+	// An identifier is one escaped path segment.
+	e := newEnv(t)
+	e.st.AddSource(tenant, "a/b c")
+	d := e.delivery(push5, 2, seqD02, e.m1)
+	d.Source = "a/b c"
+	o, log := e.run(e.client(), d)
+	wantOutcome(t, o, Published, 0)
+	if len(log) == 0 || log[0] != "PUT /api/v1/cost/sources/a/b c/manifests/1 201" {
+		t.Errorf("requests %v", log)
+	}
+}
+
+// TestPollSchedule: each GET is sent PollEvery after the previous answer, a GET's or a replay's, when requests take time.
+func TestPollSchedule(t *testing.T) {
+	e := newEnv(t)
+	type req struct {
+		method string
+		at     time.Time
+	}
+	var reqs []req
+	e.st.SetKnobs(pulsustest.Knobs{LoadFailures: 2, HoldAt: "", After: func(q pulsustest.Request) {
+		if q.Method == "GET" || strings.HasSuffix(q.Path, "/replay") {
+			reqs = append(reqs, req{q.Method, e.clock.Now()})
+			e.clock.Advance(3 * time.Second) // the request takes 3 s
+		}
+	}})
+	o, _ := e.run(e.client(), e.delivery(push5, 2, seqD02, e.m1))
+	wantOutcome(t, o, Published, 0)
+	var seq []string
+	for _, r := range reqs {
+		seq = append(seq, r.method)
+	}
+	if strings.Join(seq, " ") != "GET POST GET POST GET" {
+		t.Fatalf("requests %v", seq)
+	}
+	for i := 1; i < len(reqs); i++ {
+		gap := reqs[i].at.Sub(reqs[i-1].at.Add(3 * time.Second))
+		want := PollEvery
+		if reqs[i].method == "POST" {
+			want = 0 // a replay follows its GET's answer at once
+		}
+		if gap != want {
+			t.Errorf("request %d (%s): %v after the previous answer, want %v", i, reqs[i].method, gap, want)
+		}
+	}
+}

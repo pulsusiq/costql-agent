@@ -42,13 +42,16 @@ func Open(path string) (Reader, error) {
 	if err != nil {
 		return nil, err
 	}
-	r, err := newCSV(f)
+	r, err := NewCSV(f)
 	if err != nil {
 		f.Close()
 		return nil, err
 	}
 	return r, nil
 }
+
+// NewCSV reads CSV from f, which Close closes.
+func NewCSV(f io.ReadCloser) (Reader, error) { return newCSV(f) }
 
 type csvReader struct {
 	f    io.Closer

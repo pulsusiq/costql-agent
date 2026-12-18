@@ -12,6 +12,7 @@ import (
 	"io"
 	"math/big"
 	"net/http"
+	"net/url"
 	"regexp"
 	"slices"
 	"sort"
@@ -481,13 +482,19 @@ func closeConn(w http.ResponseWriter) {
 	}
 }
 
-// route gives the method an endpoint allows and its parts.
+// route gives the method an endpoint allows and its parts, each segment of the escaped path unescaped.
 func route(path string) (allow string, p []string) {
 	rest, ok := strings.CutPrefix(path, "/api/v1/cost/")
 	if !ok {
 		return "", nil
 	}
 	p = strings.Split(rest, "/")
+	for i, seg := range p {
+		var err error
+		if p[i], err = url.PathUnescape(seg); err != nil {
+			return "", nil
+		}
+	}
 	switch {
 	case len(p) == 4 && p[0] == "sources" && p[2] == "manifests":
 		return http.MethodPut, p
@@ -504,7 +511,7 @@ func route(path string) (allow string, p []string) {
 }
 
 func (s *Server) handle(r *http.Request, body []byte) answer {
-	allow, p := route(r.URL.Path)
+	allow, p := route(r.URL.EscapedPath())
 	if allow == "" {
 		return errAnswer(404, "not_found", "no such endpoint")
 	}
@@ -609,19 +616,23 @@ func (s *Server) manifest(so *source, vs string, body []byte) answer {
 	}
 }
 
-// cmpSeq compares element by element; a sequence against an unsequenced
-// active publication (no elements) is higher.
+// cmpSeq compares element by element, the first unequal element deciding; of
+// two that agree as far as the shorter goes (an unsequenced publication has no
+// elements), the longer is higher.
 func cmpSeq(a, b []uint64) int {
-	if len(a) != len(b) {
-		return 1
-	}
-	for i := range a {
+	for i := range min(len(a), len(b)) {
 		if a[i] != b[i] {
 			if a[i] < b[i] {
 				return -1
 			}
 			return 1
 		}
+	}
+	switch {
+	case len(a) > len(b):
+		return 1
+	case len(a) < len(b):
+		return -1
 	}
 	return 0
 }
@@ -734,15 +745,14 @@ func importAnswer(status int, im *imp) answer {
 		ActiveSequence: activeSeq(im.src, im.c.Dataset, im.c.Scope), Failures: im.failures,
 		ReplayEligible: im.replayEligible && im.state == "failed", ControlTotals: im.totals}
 	if w.Failures == nil {
-		w.Failures = []Failure{}
+		w.Failures = []Failure{} // the one place an empty collection is encoded
 	}
 	b, _ := json.Marshal(w)
 	return answer{status: status, body: b}
 }
 
 func quarantineAnswer(so *source, c *createReq, reason string) answer {
-	b, _ := json.Marshal(wireImport{State: "quarantined", PartsHeld: []int{}, Reason: reasonOf(reason), ActiveSequence: activeSeq(so, c.Dataset, c.Scope), Failures: []Failure{}})
-	return answer{status: 409, body: b}
+	return importAnswer(409, &imp{src: so, c: *c, state: "quarantined", reason: reason}) // recorded nowhere: the held import stands
 }
 
 var hexRE = regexp.MustCompile(`^[0-9a-f]{64}$`)

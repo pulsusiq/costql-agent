@@ -41,8 +41,18 @@ func (c *Clock) Sleep(ctx context.Context, d time.Duration) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	c.move(d, true)
+	return ctx.Err()
+}
+
+// Advance moves the clock by d without a sleep: the time a request takes.
+func (c *Clock) Advance(d time.Duration) { c.move(d, false) }
+
+func (c *Clock) move(d time.Duration, sleep bool) {
 	c.mu.Lock()
-	c.sleeps = append(c.sleeps, d)
+	if sleep {
+		c.sleeps = append(c.sleeps, d)
+	}
 	c.now = c.now.Add(d)
 	var fire []context.CancelCauseFunc
 	kept := c.deadlines[:0]
@@ -58,7 +68,6 @@ func (c *Clock) Sleep(ctx context.Context, d time.Duration) error {
 	for _, f := range fire {
 		f(context.DeadlineExceeded)
 	}
-	return ctx.Err()
 }
 
 // WithDeadline is a context cancelled once the fake time passes t.
