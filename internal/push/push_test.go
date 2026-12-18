@@ -1573,6 +1573,10 @@ func TestPollSchedule(t *testing.T) {
 			if g := strings.Join(got, " "); g != c.want {
 				t.Errorf("requests %s, want %s", g, c.want)
 			}
+			// A push that cannot GET again before poll_timeout ends without waiting past it.
+			if end := e.clock.Now().Sub(start); c.kind == Retryable && end > c.timeout+c.took {
+				t.Errorf("ended at %v, past poll_timeout %v", end, c.timeout)
+			}
 		})
 	}
 }
