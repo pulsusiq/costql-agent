@@ -1,5 +1,6 @@
-# PR security checks (design §1). Every check runs even if an earlier one failed. The Go checks run
-# once the repository has a go.mod; until then their planted-input self-tests still run.
+# PR security checks (design §1). Every check runs even if an earlier one failed. Whether the
+# repository has a Go module is decided once, by has-go; every Go check reads its answer. Go itself
+# is the version go.mod names.
 name: security-pr
 on:
   pull_request:
@@ -11,6 +12,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   supply-chain:
+    needs: [has-go]
     runs-on: ubuntu-latest
     permissions: { contents: read }
     steps:
@@ -19,7 +21,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { fetch-depth: 0, persist-credentials: false }
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with: { go-version: "1.27", cache: false }
+        with: { go-version-file: go.mod, cache: false }
       - run: ci/security/install-tools.sh gitleaks zizmor actionlint hadolint golangci-lint
       - env: { GOBIN: "${{ runner.temp }}/bin" }
         run: |
@@ -31,7 +33,7 @@ jobs:
         if: ${{ !cancelled() }}
         run: ci/security/accepted.py lint security/accepted.toml
       - name: Go (lint, vulnerabilities, licences), both shipped architectures
-        if: ${{ !cancelled() && hashFiles('go.mod') != '' }}
+        if: ${{ !cancelled() && needs.has-go.outputs.go == 'true' }}
         run: |
           rc=0
           for a in amd64 arm64; do for g in lint vuln licences; do ci/security/go-gates.sh "$g" "$a" || rc=1; done; done
