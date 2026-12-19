@@ -1,0 +1,3 @@
+x_AgentRule,ServiceName,BilledCost,ChargePeriodStart
+R1,Compute Engine,10.5,2026-11-15T10:00:00Z
+R2,,-0.01,2026-11-15T10:00:00Z
