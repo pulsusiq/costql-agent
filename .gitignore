@@ -37,3 +37,4 @@ go.work.sum
 /out/
 /dist/
 /in/
+__pycache__/
