@@ -2,6 +2,10 @@ module github.com/pulsusiq/costql-agent
 
 go 1.27.2
 
+// The toolchain CI builds and scans with (setup-go reads this line): the newest 1.27 patch,
+// whose standard library has no known called vulnerability.
+toolchain go1.27.5
+
 require (
 	github.com/gowebpki/jcs v1.0.2
 	github.com/parquet-go/parquet-go v0.34.0
