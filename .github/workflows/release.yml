@@ -137,7 +137,7 @@ jobs:
     # no checkout: nothing from the tag runs with these grants. It needs every gate: the full build, the index,
     # the scans and the rebuild. outputs.verified is set only once this attempt's self-verification passed. It
     # writes nothing to the Release: security-publish attaches what it verified.
-    needs: [build, index, security, reproduce]
+    needs: [targets, build, index, security, reproduce]
     runs-on: ubuntu-latest
     # verified: the attempt that verified; release-files: the id of the files it verified, for security-publish
     outputs: { verified: "${{ steps.verified.outputs.attempt }}", release-files: "${{ steps.files.outputs.artifact-id }}" }
@@ -154,7 +154,9 @@ jobs:
       - uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3.9.1
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with: { pattern: packages-*, path: dist/, merge-multiple: true }
-      - run: ls dist/costql-agent-*-linux-amd64.tar.gz dist/costql-agent-*-linux-arm64.tar.gz
+      - name: An archive for every release target
+        env: { TARGETS: "${{ needs.targets.outputs.include }}" }
+        run: for a in $(jq -r '.[].arch' <<< "$TARGETS"); do ls "dist/costql-agent-"*"-linux-$a.tar.gz"; done
       - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with: { registry: ghcr.io, username: "${{ github.actor }}", password: "${{ github.token }}" }
       - name: Sign the image index (keyless)
@@ -178,8 +180,6 @@ jobs:
           cosign verify --certificate-oidc-issuer "$ISSUER" --certificate-identity "$IDENTITY" "$IMAGE@$DIGEST" > /dev/null
           cosign verify-blob SHA256SUMS --bundle SHA256SUMS.sigstore.json --certificate-oidc-issuer "$ISSUER" --certificate-identity "$IDENTITY"
           sha256sum -c SHA256SUMS
-      - id: verified  # the attempt that verified: a rerun of failed jobs reuses this output, so the writer compares it
-        run: echo "attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
       # the files the Release carries, verified above, for security-publish to attach: the one job that writes to
       # the Release, with the one keep-stage-replace rule (no checkout runs with these grants either)
       - id: files
@@ -192,6 +192,10 @@ jobs:
             dist/SHA256SUMS.sigstore.json
           if-no-files-found: error
           overwrite: true
+      # set last: only once the files are verified and stored for security-publish (a failed transfer leaves
+      # it unset, so nothing is published)
+      - id: verified  # the attempt that verified: a rerun of failed jobs reuses this output, so the writer compares it
+        run: echo "attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
 
   # The security report, and its publication to the Release (the same jobs as PulsusDB's, parts 4a, 4c and 4d).
   security-report:
@@ -320,6 +324,10 @@ jobs:
     steps:
       - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with: { egress-policy: audit }
+      # the names contract only (data: nothing from the tag runs here)
+      - if: ${{ !cancelled() }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false, sparse-checkout: ci/security/assets.json, sparse-checkout-cone-mode: false }
       # the report bundle, and the scan artifacts themselves: publication attaches each file once, from the
       # bundle where it was staged and from its scan artifact otherwise. The bundle is the one the report job
       # stored in the attempt it ran (by id: a name could find an earlier attempt's); none stored, none taken
@@ -337,27 +345,41 @@ jobs:
         with: { pattern: "security-binary-*", path: in/ }
       # the release files publish verified in this attempt (by id), attached by the step below like every
       # other file; an attached signature bundle that verifies the SHA256SUMS being published is kept
-      - if: ${{ !cancelled() && needs.publish.outputs.release-files != '' }}
+      - id: files
+        if: ${{ !cancelled() && needs.publish.outputs.release-files != '' }}
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with: { artifact-ids: "${{ needs.publish.outputs.release-files }}", path: in/release-files, merge-multiple: true }
+      - name: The verified files reached this job (else nothing is published)
+        if: ${{ !cancelled() && steps.files.outcome != 'success' }}
+        run: |
+          echo "::error::the files publish verified could not be downloaded here: nothing is published"
+          exit 1
       - uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3.9.1
       - name: Keep an attached signature bundle that verifies
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.files.outcome == 'success' }}
         env:
           IDENTITY: https://github.com/pulsusiq/costql-agent/.github/workflows/release.yml@${{ github.ref }}
           ISSUER: https://token.actions.githubusercontent.com
         run: |
           # a rerun signs again, with new bytes: the attached bundle is kept (this one not attached) when the
           # attached SHA256SUMS is this one and its bundle verifies it with this workflow's identity
+          # an attached bundle that cannot be read is kept as it is, and named (part 4e §4)
           d="$(mktemp -d)"; f=in/release-files
           [ -s "$f/SHA256SUMS" ] && [ -s "$f/SHA256SUMS.sigstore.json" ] || exit 0
-          gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --pattern SHA256SUMS --pattern SHA256SUMS.sigstore.json --dir "$d" 2> /dev/null || exit 0
+          if ! assets="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$GITHUB_REF_NAME" --jq '.assets[].name' 2>&1)"; then
+            grep -q "Not Found" <<< "$assets" && exit 0  # no Release yet: nothing attached to keep
+            echo "::error::the Release's assets could not be listed: the attached signature bundle, if any, is kept"; rm "$f/SHA256SUMS.sigstore.json"; exit 1
+          fi
+          grep -qx SHA256SUMS.sigstore.json <<< "$assets" || exit 0  # none attached
+          if ! gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --pattern SHA256SUMS --pattern SHA256SUMS.sigstore.json --dir "$d"; then
+            echo "::error::the attached signature bundle could not be read to verify it: left as it is"; rm "$f/SHA256SUMS.sigstore.json"; exit 1
+          fi
           if cmp -s "$d/SHA256SUMS" "$f/SHA256SUMS" &&
              cosign verify-blob "$f/SHA256SUMS" --bundle "$d/SHA256SUMS.sigstore.json" --certificate-oidc-issuer "$ISSUER" --certificate-identity "$IDENTITY" > /dev/null; then
             echo "the attached signature bundle verifies this SHA256SUMS: kept"; rm "$f/SHA256SUMS.sigstore.json"
           fi
       - name: Attach to the Release
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.files.outcome == 'success' }}
         run: |
           # attach each file once: the staged copy in out/assets where there is one, the scan artifact's
           # otherwise; a copy that does not match the report's checksum, or an incomplete Markdown report, is
@@ -368,8 +390,13 @@ jobs:
           set +e -uo pipefail
           out=out in=in tag="${GITHUB_REF_NAME:?}" repo="${GITHUB_REPOSITORY:?}"; rc=0
           run="https://github.com/$repo/actions/runs/${GITHUB_RUN_ID:-}"; base="https://github.com/$repo/releases/download/$tag"
-          # the security results among a Release's assets (pulsusdb's packages share the Release)
-          ours='^(sbom-|grype-|security-report\.|licences|licence-texts-|THIRD-PARTY-LICENSES|cargo-deny-|gitleaks|govulncheck-|codeql-)|\.openvex\.json$'
+          # the security results among a Release's assets (pulsusdb's packages share the Release), by the
+          # names of the one contract the scans and the report read (ci/security/assets.json)
+          mapfile -t prefixes < <(jq -r '.release_asset_prefixes[]' ci/security/assets.json)
+          mapfile -t suffixes < <(jq -r '.release_asset_suffixes[]' ci/security/assets.json)
+          [ "${#prefixes[@]}" -gt 0 ] || { echo "::error::ci/security/assets.json not read: no security result can be recognised"; exit 1; }
+          ours() { local p; for p in "${prefixes[@]}"; do [[ "$1" == "$p"* ]] && return 0; done
+                   for p in "${suffixes[@]}"; do [[ "$1" == *"$p" ]] && return 0; done; return 1; }
           declare -A have sum from expect avail; files=(); work="$(mktemp -d)"; mkdir -p publish-out
           from[SECURITY-SHA256SUMS]=log  # printed there (and kept as the security-publish-checksums artifact)
           while read -r h n; do sum[$n]="$h"; done < "$out/assets/SECURITY-SHA256SUMS" 2>/dev/null
@@ -448,7 +475,7 @@ jobs:
           # first listing after the uploads that succeeds; attached as SECURITY-SHA256SUMS and printed in the log
           sums() {
             while read -r id n st dg; do [ "$st" = uploaded ] && [ "${n%.new*}" != SECURITY-SHA256SUMS ] &&
-              grep -Eq "$ours" <<< "${n%.new*}" && printf '%s  %s\n' "${dg#sha256:}" "$n"; done <<< "$1" | sort -k2 > publish-out/SECURITY-SHA256SUMS
+              ours "${n%.new*}" && printf '%s  %s\n' "${dg#sha256:}" "$n"; done <<< "$1" | sort -k2 > publish-out/SECURITY-SHA256SUMS
             if [ -s publish-out/SECURITY-SHA256SUMS ]; then
               echo "SECURITY-SHA256SUMS:"; cat publish-out/SECURITY-SHA256SUMS
               loc[SECURITY-SHA256SUMS]="$(sha256sum < publish-out/SECURITY-SHA256SUMS | cut -d' ' -f1)"; expect[SECURITY-SHA256SUMS]=1
