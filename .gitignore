@@ -35,3 +35,5 @@ go.work.sum
 
 # security scan results (ci/security/scan-source.sh)
 /out/
+/dist/
+/in/
