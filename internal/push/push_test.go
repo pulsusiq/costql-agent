@@ -1,0 +1,1582 @@
+package push
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/pulsusiq/costql-agent/internal/focus"
+	"github.com/pulsusiq/costql-agent/internal/focusfile"
+	"github.com/pulsusiq/costql-agent/internal/manifest"
+	"github.com/pulsusiq/costql-agent/internal/parquet"
+	"github.com/pulsusiq/costql-agent/internal/pulsustest"
+)
+
+const (
+	tenant  = "acme"
+	src     = "gcp-main"
+	push5   = "../../testdata/push5.csv"
+	idD02   = "3eebbf68f4876d22ef9499b16d159ab54851af0b7d8ba0a70dffd5fa1dcc1687"
+	idD01   = "f493d2ef2bde3c66161da74ca3f401c55c69fe23f5da4a769de9fe41ca2354f2"
+	hash5   = "d28c0d1e00365aa537527fd3a7caaff51ae5fc951ec76186927f7dbb71a0a84e"
+	totals5 = `{"USD":{"billed":"11.691500000000","effective":"18.891500000000"}}`
+)
+
+var (
+	scope  = []string{"A", "202611", "2026-11-15"}
+	seqD01 = []uint64{1, 1794736800000000, 4000}
+	seqD02 = []uint64{1, 1794758400000000, 4200}
+)
+
+// Paths of the log.
+const (
+	creates = "/api/v1/cost/sources/gcp-main/imports"
+)
+
+func man(v int) string             { return fmt.Sprintf("/api/v1/cost/sources/gcp-main/manifests/%d", v) }
+func part(id string, n int) string { return "/api/v1/cost/imports/" + id + fmt.Sprintf("/parts/%d", n) }
+func commit(id string) string      { return "/api/v1/cost/imports/" + id + "/commit" }
+func get(id string) string         { return "/api/v1/cost/imports/" + id }
+func replay(id string) string      { return "/api/v1/cost/imports/" + id + "/replay" }
+func L(method, path string, status int) string {
+	return fmt.Sprintf("%s %s %d", method, path, status)
+}
+
+// published is the log of a first push of 3 parts as import id.
+func published(id string, manifestStatus int) []string {
+	return []string{L("PUT", man(1), manifestStatus), L("POST", creates, 201),
+		L("PUT", part(id, 1), 200), L("PUT", part(id, 2), 200), L("PUT", part(id, 3), 200),
+		L("POST", commit(id), 202), L("GET", get(id), 200)}
+}
+
+type env struct {
+	t     *testing.T
+	st    *pulsustest.Server
+	hs    *httptest.Server
+	clock *pulsustest.Clock
+	logs  *syncBuffer
+	m1    manifest.Manifest
+	mark  int
+}
+
+type syncBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
+}
+
+func newEnv(t *testing.T) *env {
+	st := pulsustest.New()
+	st.AddSource(tenant, src)
+	hs := httptest.NewServer(st)
+	t.Cleanup(hs.Close)
+	m1, err := manifest.Load("../../testdata/m1.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &env{t: t, st: st, hs: hs, clock: pulsustest.NewClock(), logs: &syncBuffer{}, m1: m1}
+}
+
+func (e *env) client(mod ...func(*Config)) *Client {
+	cfg := Config{URL: e.hs.URL, Tenant: tenant, Clock: e.clock, Log: slog.New(slog.NewJSONHandler(e.logs, nil))}
+	for _, f := range mod {
+		f(&cfg)
+	}
+	return NewClient(cfg)
+}
+
+func manifestOf(t *testing.T, body string) manifest.Manifest {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "m.json")
+	if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m, err := manifest.Load(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return m
+}
+
+func m2(t *testing.T) manifest.Manifest {
+	return manifestOf(t, `{"mapping_version":2,"focus_version":"1.5","datasets":["CostAndUsage"],"sequence_elements":["mapping_version","export_time_us","row_count"]}`)
+}
+
+// spool writes a file's parts at r rows a part.
+func spool(t *testing.T, fs parquet.FS, path string, r uint64) (*parquet.Spooled, *focus.Summary) {
+	t.Helper()
+	rd, err := focusfile.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rd.Close()
+	sum := focus.NewSummary(rd.Columns())
+	sp, err := parquet.Spool(context.Background(), fs, t.TempDir(), rd.Columns(), r, rd.Next, sum)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return sp, sum
+}
+
+func (e *env) delivery(path string, r uint64, seq []uint64, m manifest.Manifest) *Delivery {
+	sp, sum := spool(e.t, parquet.OS, path, r)
+	return &Delivery{Source: src, Dataset: focus.CostAndUsage, Scope: scope, Sequence: seq, Manifest: m,
+		RowCount: sum.Rows(), ContentHash: sum.ContentHash(), Totals: sum.Totals(), Parts: sp,
+		Respool: func(_ context.Context, n uint64) (*parquet.Spooled, error) {
+			sp, _ := spool(e.t, parquet.OS, path, n)
+			return sp, nil
+		}}
+}
+
+// run pushes d and returns its outcome and the log of its requests alone.
+func (e *env) run(c *Client, d *Delivery) (Outcome, []string) {
+	return e.runCtx(context.Background(), c, d)
+}
+
+func (e *env) runCtx(ctx context.Context, c *Client, d *Delivery) (Outcome, []string) {
+	o := c.Push(ctx, d)
+	log := e.st.Log()
+	got := log[e.mark:]
+	e.mark = len(log)
+	return o, got
+}
+
+func (e *env) skip() { e.mark = len(e.st.Log()) }
+
+func (e *env) raw(method, path string, body []byte, hdr ...string) (int, []byte) {
+	e.t.Helper()
+	st, b, err := pulsustest.Do(e.hs.URL, tenant, method, path, body, hdr...)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return st, b
+}
+
+func totalsJSON(d *Delivery) string {
+	b, _ := json.Marshal(wireTotals(d.Totals))
+	return string(b)
+}
+
+func wireTotals(t map[string]focus.Totals) map[string]Totals {
+	out := map[string]Totals{}
+	for k, v := range t {
+		out[k] = Totals{Billed: v.Billed.String(), Effective: v.Effective.String()}
+	}
+	return out
+}
+
+// rawUpload creates an import of d's rows under id, sends every part and, if asked, commits; it returns the import ID.
+func (e *env) rawUpload(d *Delivery, id string, mv uint64, seq []uint64, doCommit bool) string {
+	e.t.Helper()
+	seqJSON, _ := json.Marshal(seq)
+	body := fmt.Sprintf(`{"delivery_id":%q,"dataset":"CostAndUsage","scope":["A","202611","2026-11-15"],"correction_style":"replacement","sequence":%s,"mapping_version":%d,"focus_version":"1.5","format":"parquet","rows_per_part":%d,"part_count":%d,"row_count":%d,"content_hash":%q,"control_totals":%s}`,
+		id, seqJSON, mv, d.Parts.RowsPerPart, d.Parts.Count, d.RowCount, d.ContentHash, totalsJSON(d))
+	st, b := e.raw("POST", creates, []byte(body))
+	var im struct {
+		ID string `json:"import_id"`
+	}
+	json.Unmarshal(b, &im)
+	if st != 201 {
+		return im.ID
+	}
+	for n := 1; n <= d.Parts.Count; n++ {
+		p, _ := d.Parts.Part(n)
+		b, _ := os.ReadFile(p.Path)
+		e.raw("PUT", part(im.ID, n), b, "X-Pulsus-Part-SHA256", p.SHA256)
+	}
+	if doCommit {
+		e.raw("POST", commit(im.ID), nil)
+	}
+	return im.ID
+}
+
+func (e *env) registerRaw(m manifest.Manifest) {
+	e.t.Helper()
+	if st, b := e.raw("PUT", man(int(m.MappingVersion)), m.Bytes); st != 201 && st != 200 {
+		e.t.Fatalf("manifest %d: %d %s", m.MappingVersion, st, b)
+	}
+}
+
+func eq(t *testing.T, what string, got, want []string) {
+	t.Helper()
+	if !slices.Equal(got, want) {
+		t.Errorf("%s:\n got %s\nwant %s", what, strings.Join(got, "\n     "), strings.Join(want, "\n     "))
+	}
+}
+
+func wantOutcome(t *testing.T, o Outcome, kind Kind, code int) {
+	t.Helper()
+	if o.Kind != kind || o.ExitCode() != code {
+		t.Errorf("outcome %+v (exit %d), want %s exit %d", o, o.ExitCode(), kind, code)
+	}
+}
+
+func count(log []string, prefix string) int {
+	n := 0
+	for _, l := range log {
+		if strings.HasPrefix(l, prefix) {
+			n++
+		}
+	}
+	return n
+}
+
+// D01.
+func TestPublishFirst(t *testing.T) {
+	e := newEnv(t)
+	e.st.AuthUser, e.st.AuthPass = "agent", "s3cret"
+	var reqs []pulsustest.Request
+	e.st.SetKnobs(pulsustest.Knobs{After: func(r pulsustest.Request) { reqs = append(reqs, r) }})
+	d := e.delivery(push5, 2, seqD01, e.m1)
+	o, log := e.run(e.client(func(c *Config) { c.Username, c.Password = "agent", "s3cret" }), d)
+	wantOutcome(t, o, Published, 0)
+	if o.ImportID != "imp-1" || o.State != "published" || string(o.Line()) != `{"outcome":"published","import_id":"imp-1","state":"published"}`+"\n" {
+		t.Errorf("outcome %+v line %s", o, o.Line())
+	}
+	eq(t, "requests", log, published("imp-1", 201))
+	if len(reqs) != 7 {
+		t.Fatalf("%d requests", len(reqs))
+	}
+	for _, r := range reqs {
+		if v := r.Header.Values("X-Scope-OrgID"); len(v) != 1 || v[0] != tenant {
+			t.Errorf("%s %s: X-Scope-OrgID %v", r.Method, r.Path, v)
+		}
+		if r.Header.Get("Authorization") != "Basic YWdlbnQ6czNjcmV0" {
+			t.Errorf("%s %s: Authorization %q", r.Method, r.Path, r.Header.Get("Authorization"))
+		}
+	}
+	if string(reqs[0].Body) != string(e.m1.Bytes) {
+		t.Errorf("manifest body %s", reqs[0].Body)
+	}
+	want := `{"delivery_id":"` + idD01 + `","dataset":"CostAndUsage","scope":["A","202611","2026-11-15"],"correction_style":"replacement","sequence":[1,1794736800000000,4000],"mapping_version":1,"focus_version":"1.5","format":"parquet","rows_per_part":2,"part_count":3,"row_count":5,"content_hash":"` + hash5 + `","control_totals":` + totals5 + `}`
+	if string(reqs[1].Body) != want {
+		t.Errorf("create body\n got %s\nwant %s", reqs[1].Body, want)
+	}
+	for n := 1; n <= 3; n++ {
+		r := reqs[1+n]
+		p, _ := d.Parts.Part(n)
+		if r.ContentLength != p.Size || int64(len(r.Body)) != p.Size || r.Header.Get("Content-Type") != "application/vnd.apache.parquet" || r.Header.Get("X-Pulsus-Part-SHA256") != p.SHA256 {
+			t.Errorf("part %d: length %d, body %d, size %d, type %q, sha %q", n, r.ContentLength, len(r.Body), p.Size, r.Header.Get("Content-Type"), r.Header.Get("X-Pulsus-Part-SHA256"))
+		}
+	}
+	if e.st.Published(tenant, src) != 1 {
+		t.Errorf("%d publications", e.st.Published(tenant, src))
+	}
+}
+
+// D02.
+func TestHigherSequenceSupersedes(t *testing.T) {
+	e := newEnv(t)
+	c := e.client()
+	wantOutcome(t, first(e.run(c, e.delivery(push5, 2, seqD01, e.m1))), Published, 0)
+	o, log := e.run(c, e.delivery(push5, 2, seqD02, e.m1))
+	wantOutcome(t, o, Published, 0)
+	eq(t, "second push", log, published("imp-2", 200))
+	if im, _ := e.st.Import("imp-1"); im.State != "superseded" {
+		t.Errorf("first import %s", im.State)
+	}
+	if a := e.st.Active(tenant, src, "CostAndUsage", scope); a.ImportID != "imp-2" || !slices.Equal(a.Sequence, seqD02) {
+		t.Errorf("active %+v", a)
+	}
+}
+
+func first(o Outcome, _ []string) Outcome { return o }
+
+// D03.
+func TestResendAfterPublish(t *testing.T) {
+	e := newEnv(t)
+	c := e.client()
+	wantOutcome(t, first(e.run(c, e.delivery(push5, 2, seqD02, e.m1))), Published, 0)
+	o, log := e.run(c, e.delivery(push5, 2, seqD02, e.m1))
+	wantOutcome(t, o, Unchanged, 0)
+	eq(t, "resend", log, []string{L("PUT", man(1), 200), L("POST", creates, 200)})
+	if o.ImportID != "imp-1" || e.st.Published(tenant, src) != 1 {
+		t.Errorf("outcome %+v, %d publications", o, e.st.Published(tenant, src))
+	}
+}
+
+// D05.
+func TestNewMappingVersion(t *testing.T) {
+	e := newEnv(t)
+	c := e.client()
+	wantOutcome(t, first(e.run(c, e.delivery(push5, 2, seqD02, e.m1))), Published, 0)
+	seq2 := []uint64{2, 1794758400000000, 4200}
+	o, log := e.run(c, e.delivery(push5, 2, seq2, m2(t)))
+	wantOutcome(t, o, Published, 0)
+	if len(log) != 7 || log[0] != L("PUT", man(2), 201) {
+		t.Errorf("log %v", log)
+	}
+	if a := e.st.Active(tenant, src, "CostAndUsage", scope); !slices.Equal(a.Sequence, seq2) {
+		t.Errorf("active %+v", a)
+	}
+}
+
+// D06.
+func TestOldManifestRefused(t *testing.T) {
+	e := newEnv(t)
+	c := e.client()
+	seq2 := []uint64{2, 1794758400000000, 4200}
+	wantOutcome(t, first(e.run(c, e.delivery(push5, 2, seq2, m2(t)))), Published, 0)
+	o, log := e.run(c, e.delivery(push5, 2, seqD02, e.m1))
+	wantOutcome(t, o, Failed, 1)
+	eq(t, "old agent", log, []string{L("PUT", man(1), 409)})
+	if o.Reason != "manifest_refused" {
+		t.Errorf("reason %q", o.Reason)
+	}
+	if a := e.st.Active(tenant, src, "CostAndUsage", scope); !slices.Equal(a.Sequence, seq2) || a.ImportID != "imp-1" {
+		t.Errorf("active %+v", a)
+	}
+}
+
+// D08 and §4.7.
+func TestInterruption(t *testing.T) {
+	rows := []struct {
+		name     string
+		cancelAt int // request ordinal of the interrupted run whose answer is lost; 0 before the run
+		hold     string
+		between  string // the interrupted import's state between runs; "" none
+		held     []int
+		second   []string
+		kind     Kind
+	}{
+		{"before the first request", 0, "", "", nil, published("imp-2", 200), Published},
+		{"after the manifest's answer", 1, "", "", nil, published("imp-2", 200), Published},
+		{"after the create's answer", 2, "", "receiving", []int{}, []string{L("PUT", man(1), 200), L("POST", creates, 200),
+			L("PUT", part("imp-2", 1), 200), L("PUT", part("imp-2", 2), 200), L("PUT", part("imp-2", 3), 200),
+			L("POST", commit("imp-2"), 202), L("GET", get("imp-2"), 200)}, Published},
+		{"after part k of n", 3, "", "receiving", []int{1}, []string{L("PUT", man(1), 200), L("POST", creates, 200),
+			L("PUT", part("imp-2", 2), 200), L("PUT", part("imp-2", 3), 200),
+			L("POST", commit("imp-2"), 202), L("GET", get("imp-2"), 200)}, Published},
+		{"after the commit, import at loaded", 6, "loaded", "loaded", []int{1, 2, 3}, []string{L("PUT", man(1), 200), L("POST", creates, 200),
+			L("GET", get("imp-2"), 200)}, Unchanged},
+		{"after publication", 7, "", "published", []int{1, 2, 3}, []string{L("PUT", man(1), 200), L("POST", creates, 200)}, Unchanged},
+	}
+	for _, r := range rows {
+		t.Run(r.name, func(t *testing.T) {
+			e := newEnv(t)
+			c := e.client()
+			wantOutcome(t, first(e.run(c, e.delivery(push5, 2, seqD01, e.m1))), Published, 0)
+			ctx, cancel := context.WithCancel(context.Background())
+			base := len(e.st.Log())
+			e.st.SetKnobs(pulsustest.Knobs{HoldAt: r.hold, After: func(q pulsustest.Request) {
+				if q.N-base == r.cancelAt {
+					cancel()
+				}
+			}})
+			if r.cancelAt == 0 {
+				cancel()
+			}
+			o, log := e.runCtx(ctx, c, e.delivery(push5, 2, seqD02, e.m1))
+			wantOutcome(t, o, Retryable, 2)
+			if len(log) != r.cancelAt {
+				t.Errorf("first run: %v", log)
+			}
+			im, ok := e.st.Import("imp-2")
+			if r.between == "" && ok || r.between != "" && (im.State != r.between || !slices.Equal(im.PartsHeld, r.held)) {
+				t.Errorf("between runs: %+v", im)
+			}
+			if a := e.st.Active(tenant, src, "CostAndUsage", scope); r.between != "published" && a.ImportID != "imp-1" {
+				t.Errorf("between runs, active %+v", a)
+			}
+			e.st.SetKnobs(pulsustest.Knobs{})
+			o, log = e.run(c, e.delivery(push5, 2, seqD02, e.m1))
+			wantOutcome(t, o, r.kind, 0)
+			eq(t, "second run", log, r.second)
+			if o.ImportID != "imp-2" || e.st.Published(tenant, src) != 2 {
+				t.Errorf("outcome %+v, %d publications", o, e.st.Published(tenant, src))
+			}
+			if a := e.st.Active(tenant, src, "CostAndUsage", scope); a.ImportID != "imp-2" {
+				t.Errorf("active %+v", a)
+			}
+		})
+	}
+}
+
+// D10 and B12.
+func TestStaleVersionAtPublication(t *testing.T) {
+	e := newEnv(t)
+	c := e.client()
+	d := e.delivery(push5, 2, seqD02, e.m1)
+	other := e.delivery("../../testdata/im.csv", 1000, nil, e.m1)
+	seq2 := []uint64{2, 1794736800000000, 4000}
+	e.st.SetKnobs(pulsustest.Knobs{After: func(q pulsustest.Request) {
+		if q.Method == "PUT" && q.Path == part("imp-1", 1) {
+			e.registerRaw(m2(t))
+			e.rawUpload(other, "raw-v2", 2, seq2, true)
+		}
+	}})
+	o, log := e.run(c, d)
+	wantOutcome(t, o, Failed, 1)
+	eq(t, "run", log, []string{L("PUT", man(1), 201), L("POST", creates, 201), L("PUT", part("imp-1", 1), 200),
+		L("PUT", man(2), 201), L("POST", creates, 201), L("PUT", part("imp-2", 1), 200), L("POST", commit("imp-2"), 202),
+		L("PUT", part("imp-1", 2), 200), L("PUT", part("imp-1", 3), 200), L("POST", commit("imp-1"), 202), L("GET", get("imp-1"), 200)})
+	if o.Reason != "stale_sequence" || o.State != "quarantined" || !slices.Equal(o.ActiveSequence, seq2) {
+		t.Errorf("outcome %+v", o)
+	}
+	a := e.st.Active(tenant, src, "CostAndUsage", scope)
+	if a.ImportID != "imp-2" || a.ControlTotals["USD"].Billed != "208.548648000000" || len(a.ControlTotals) != 1 {
+		t.Errorf("active %+v", a)
+	}
+	e.st.SetKnobs(pulsustest.Knobs{})
+	o, log = e.run(c, e.delivery(push5, 2, seqD02, e.m1))
+	wantOutcome(t, o, Failed, 1)
+	eq(t, "a new run of the version 1 agent", log, []string{L("PUT", man(1), 409)})
+}
+
+// DL19, the agent's half.
+func TestQuarantineAtCreate(t *testing.T) {
+	e := newEnv(t)
+	c := e.client()
+	m := manifestOf(t, `{"mapping_version":1,"sequence_elements":["revision"]}`)
+	wantOutcome(t, first(e.run(c, e.delivery(push5, 2, []uint64{3}, m))), Published, 0)
+	o, log := e.run(c, e.delivery(push5, 2, []uint64{2}, m))
+	wantOutcome(t, o, Failed, 1)
+	eq(t, "stale", log, []string{L("PUT", man(1), 200), L("POST", creates, 409)})
+	line := string(o.Line())
+	if o.Reason != "stale_sequence" || !slices.Equal(o.ActiveSequence, []uint64{3}) || !strings.Contains(line, `"reason":"stale_sequence"`) || !strings.Contains(line, `"active_sequence":[3]`) {
+		t.Errorf("outcome %+v line %s", o, line)
+	}
+	o, log = e.run(c, e.delivery("../../testdata/im.csv", 2, []uint64{3}, m))
+	wantOutcome(t, o, Failed, 1)
+	eq(t, "other rows", log, []string{L("PUT", man(1), 200), L("POST", creates, 409)})
+	if o.Reason != "sequence_conflict" || !strings.Contains(string(o.Line()), `"reason":"sequence_conflict"`) {
+		t.Errorf("outcome %+v", o)
+	}
+	if a := e.st.Active(tenant, src, "CostAndUsage", scope); a.ImportID != "imp-1" || a.ControlTotals["USD"].Billed != "11.691500000000" {
+		t.Errorf("active %+v", a)
+	}
+}
+
+// DL20, the agent's half.
+func TestAuthAndTenant(t *testing.T) {
+	st := pulsustest.New()
+	st.AuthUser, st.AuthPass = "agent", "pw"
+	st.AddSource("B", src)
+	hs := httptest.NewServer(st)
+	defer hs.Close()
+	e := &env{t: t, st: st, hs: hs, clock: pulsustest.NewClock(), logs: &syncBuffer{}}
+	e.m1, _ = manifest.Load("../../testdata/m1.json")
+	var reqs []pulsustest.Request
+	st.SetKnobs(pulsustest.Knobs{After: func(r pulsustest.Request) { reqs = append(reqs, r) }})
+	as := func(tn, pw string) *Client {
+		return e.client(func(c *Config) { c.Tenant, c.Username, c.Password = tn, "agent", pw })
+	}
+	o, _ := e.run(as("B", "pw"), e.delivery(push5, 2, seqD02, e.m1))
+	wantOutcome(t, o, Published, 0)
+	for _, r := range reqs {
+		if r.Header.Get("X-Scope-OrgID") != "B" || r.Header.Get("Authorization") != "Basic YWdlbnQ6cHc=" {
+			t.Errorf("%s %s: %v", r.Method, r.Path, r.Header)
+		}
+	}
+	o, log := e.run(as("A", "pw"), e.delivery(push5, 2, seqD02, e.m1))
+	wantOutcome(t, o, Retryable, 2)
+	eq(t, "as A", log, slices.Repeat([]string{L("PUT", man(1), 404)}, 5))
+	o, log = e.run(as("B", "wrong"), e.delivery(push5, 2, seqD02, e.m1))
+	wantOutcome(t, o, Retryable, 2)
+	eq(t, "a wrong password", log, slices.Repeat([]string{L("PUT", man(1), 401)}, 5))
+}
+
+// DL22, the agent's half.
+func TestValidateOnly(t *testing.T) {
+	e := newEnv(t)
+	c := e.client()
+	var bodies [][]byte
+	e.st.SetKnobs(pulsustest.Knobs{After: func(r pulsustest.Request) {
+		if r.Path == creates {
+			bodies = append(bodies, r.Body)
+		}
+	}})
+	d := e.delivery(push5, 2, seqD02, e.m1)
+	d.ValidateOnly = true
+	o, log := e.run(c, d)
+	wantOutcome(t, o, Validated, 0)
+	eq(t, "validation", log, []string{L("POST", creates, 201), L("PUT", part("imp-1", 1), 200), L("PUT", part("imp-1", 2), 200),
+		L("PUT", part("imp-1", 3), 200), L("POST", commit("imp-1"), 202), L("GET", get("imp-1"), 200)})
+	if got := string(o.Line()); got != `{"outcome":"validated","import_id":"imp-1","state":"validated","control_totals":`+totals5+"}\n" {
+		t.Errorf("line %s", got)
+	}
+	var cr struct {
+		DeliveryID   string          `json:"delivery_id"`
+		ValidateOnly bool            `json:"validate_only"`
+		Manifest     json.RawMessage `json:"manifest"`
+	}
+	if err := json.Unmarshal(bodies[0], &cr); err != nil || !cr.ValidateOnly || string(cr.Manifest) != string(e.m1.Bytes) ||
+		cr.DeliveryID != ValidationID(src, focus.CostAndUsage, scope, seqD02, e.m1.SHA256, hash5) {
+		t.Errorf("create %s", bodies[0])
+	}
+	o, log = e.run(c, d)
+	wantOutcome(t, o, Validated, 0)
+	eq(t, "resend", log, []string{L("POST", creates, 200)})
+	edited := manifestOf(t, `{"mapping_version":1,"focus_version":"1.5","datasets":["CostAndUsage"],"sequence_elements":["mapping_version","export_time_us","row_count"],"note":"edited"}`)
+	d2 := e.delivery(push5, 2, seqD02, edited)
+	d2.ValidateOnly = true
+	o, log = e.run(c, d2)
+	wantOutcome(t, o, Validated, 0)
+	if len(log) == 0 || log[0] != L("POST", creates, 201) || o.ImportID != "imp-2" {
+		t.Errorf("edited manifest: %v %+v", log, o)
+	}
+	empty := e.delivery(headerOnly(t), 2, seqD02, e.m1)
+	empty.ValidateOnly = true
+	for _, want := range []string{"201", "200"} {
+		o, log = e.run(c, empty)
+		if got := string(o.Line()); got != `{"outcome":"validated","import_id":"imp-3","state":"validated","control_totals":{}}`+"\n" || len(log) == 0 || !strings.HasSuffix(log[0], want) {
+			t.Errorf("an empty validation, create %s: %s %v", want, got, log)
+		}
+	}
+	t.Run("PulsusDB's answer without control_totals", func(t *testing.T) {
+		e := newEnv(t)
+		e.st.SetKnobs(pulsustest.Knobs{Inject: []pulsustest.Inject{{Match: pulsustest.Match{Method: "POST", Path: creates}, Status: 200,
+			Body: []byte(`{"import_id":"imp-9","state":"validated","rows_per_part":2,"parts_held":[]}`)}}})
+		d := e.delivery(push5, 2, seqD02, e.m1)
+		d.ValidateOnly = true
+		o, _ := e.run(e.client(), d)
+		if got := string(o.Line()); got != `{"outcome":"validated","import_id":"imp-9","state":"validated","control_totals":{}}`+"\n" {
+			t.Errorf("line %s", got)
+		}
+	})
+	if e.st.Published(tenant, src) != 0 {
+		t.Error("a validation published")
+	}
+	if st, _ := e.raw("PUT", man(1), e.m1.Bytes); st != 201 {
+		t.Errorf("a validation registered its manifest: %d", st)
+	}
+}
+
+func TestClassification(t *testing.T) {
+	type setup func(e *env, d *Delivery)
+	type row struct {
+		name  string
+		pre   setup
+		knobs func(e *env) pulsustest.Knobs
+		mod   func(*Config)
+		vo    bool
+		noID  bool     // the outcome knows no import: its line's import_id is null (failed) or absent (retryable)
+		want  []string // the run's requests
+		kind  Kind
+	}
+	rawStore := func(e *env, d *Delivery) { e.registerRaw(e.m1); e.rawUpload(d, idD02, 1, seqD02, false) }
+	rawCommit := func(k pulsustest.Knobs) setup {
+		return func(e *env, d *Delivery) {
+			e.registerRaw(e.m1)
+			e.st.SetKnobs(k)
+			e.rawUpload(d, idD02, 1, seqD02, true)
+		}
+	}
+	higher := func(e *env) {
+		other := e.delivery("../../testdata/v122.csv", 2, nil, e.m1)
+		e.rawUpload(other, "raw-hi", 1, []uint64{1, 1794758400000000, 4300}, true)
+	}
+	clear := func(path string) func(e *env) pulsustest.Knobs {
+		return func(e *env) pulsustest.Knobs {
+			return pulsustest.Knobs{After: func(q pulsustest.Request) {
+				if q.Path == path {
+					e.st.Update(func(k *pulsustest.Knobs) { k.HoldAt = "" })
+				}
+			}}
+		}
+	}
+	importBody := func(state string) []byte {
+		return []byte(`{"import_id":"imp-1","state":"` + state + `","rows_per_part":2,"parts_held":[1,2,3]}`)
+	}
+	full := published("imp-1", 201)
+	get181 := append([]string{}, full[:6]...)
+	get181 = append(get181, slices.Repeat([]string{L("GET", get("imp-1"), 200)}, 181)...)
+	var rows []row
+	rows = append(rows,
+		row{name: "A1 manifest 201", want: full, kind: Published},
+		row{name: "A1 manifest 200", pre: func(e *env, _ *Delivery) { e.registerRaw(e.m1) }, want: published("imp-1", 200), kind: Published},
+		row{name: "A2 manifest 409", pre: func(e *env, _ *Delivery) { e.registerRaw(m2(e.t)) }, want: []string{L("PUT", man(1), 409)}, kind: Failed, noID: true},
+		row{name: "A3 create 201 receiving", want: full, kind: Published},
+		row{name: "A4 create 200 receiving", pre: func(e *env, d *Delivery) {
+			e.registerRaw(e.m1)
+			e.rawUpload(d, idD02, 1, seqD02, false)
+			e.st.ForgetPart("imp-1", 2)
+			e.st.ForgetPart("imp-1", 3)
+		}, want: []string{L("PUT", man(1), 200), L("POST", creates, 200), L("PUT", part("imp-1", 2), 200), L("PUT", part("imp-1", 3), 200),
+			L("POST", commit("imp-1"), 202), L("GET", get("imp-1"), 200)}, kind: Published},
+	)
+	for _, s := range []string{"staged", "validated", "loaded", "ready"} {
+		rows = append(rows, row{name: "A5 create 200 " + s, pre: rawCommit(pulsustest.Knobs{HoldAt: s}), knobs: func(e *env) pulsustest.Knobs {
+			k := clear(creates)(e)
+			k.HoldAt = s
+			return k
+		}, want: []string{L("PUT", man(1), 200), L("POST", creates, 200), L("GET", get("imp-1"), 200)}, kind: Unchanged})
+	}
+	rows = append(rows,
+		row{name: "A6 create 200 published", pre: rawCommit(pulsustest.Knobs{}), want: []string{L("PUT", man(1), 200), L("POST", creates, 200)}, kind: Unchanged},
+		row{name: "A6 create 200 superseded", pre: func(e *env, d *Delivery) { rawCommit(pulsustest.Knobs{})(e, d); higher(e) },
+			want: []string{L("PUT", man(1), 200), L("POST", creates, 200)}, kind: Unchanged},
+		row{name: "A7 create 200 validated, validate-only", vo: true, pre: func(e *env, d *Delivery) {
+			c := e.client()
+			d.ValidateOnly = true
+			c.Push(context.Background(), d)
+			e.skip()
+		}, want: []string{L("POST", creates, 200)}, kind: Validated},
+		row{name: "A8 create 200 failed, replay-eligible", pre: rawCommit(pulsustest.Knobs{LoadFailures: 1}),
+			want: []string{L("PUT", man(1), 200), L("POST", creates, 200), L("POST", replay("imp-1"), 202), L("GET", get("imp-1"), 200)}, kind: Unchanged},
+		row{name: "A9 create 200 failed", pre: rawCommit(pulsustest.Knobs{Failures: []pulsustest.Failure{{RowOrdinal: 2, Column: "BilledCost", Check: "non_null"}}}),
+			want: []string{L("PUT", man(1), 200), L("POST", creates, 200)}, kind: Failed},
+		row{name: "A9 create 200 quarantined", pre: func(e *env, d *Delivery) {
+			e.registerRaw(e.m1)
+			higher(e)
+			e.rawUpload(d, idD02, 1, seqD02, false)
+		}, want: []string{L("PUT", man(1), 200), L("POST", creates, 200)}, kind: Failed},
+		row{name: "A9 create 409", pre: func(e *env, _ *Delivery) { e.registerRaw(e.m1); higher(e) },
+			want: []string{L("PUT", man(1), 200), L("POST", creates, 409)}, kind: Failed},
+		row{name: "A9 create 409, a held ID with another hash, no import ID", pre: func(e *env, d *Delivery) {
+			e.registerRaw(e.m1)
+			other := e.delivery("../../testdata/v122.csv", 2, seqD02, e.m1)
+			e.rawUpload(other, idD02, 1, seqD02, false)
+		}, want: []string{L("PUT", man(1), 200), L("POST", creates, 409)}, kind: Failed, noID: true},
+		row{name: "A10 part 200", want: full, kind: Published},
+		row{name: "A11 part 409", knobs: func(*env) pulsustest.Knobs {
+			return pulsustest.Knobs{Inject: []pulsustest.Inject{{Match: pulsustest.Match{Method: "PUT", Path: part("imp-1", 2)}, Status: 409}}}
+		}, want: append(slices.Clone(full[:3]), L("PUT", part("imp-1", 2), 409)), kind: Failed},
+		row{name: "A12 commit 202", want: full, kind: Published},
+		row{name: "A13 commit 409", knobs: func(*env) pulsustest.Knobs {
+			return pulsustest.Knobs{Inject: []pulsustest.Inject{{Match: pulsustest.Match{Method: "POST", Path: commit("imp-1"), Times: 1}, Status: 409}}}
+		}, want: append(append(slices.Clone(full[:5]), L("POST", commit("imp-1"), 409), L("POST", creates, 200)), full[5:]...), kind: Published},
+		row{name: "A14 GET published", want: full, kind: Published},
+		row{name: "A14 GET superseded", knobs: func(e *env) pulsustest.Knobs {
+			return pulsustest.Knobs{After: func(q pulsustest.Request) {
+				if q.Path == commit("imp-1") {
+					higher(e)
+				}
+			}}
+		}, want: append(slices.Clone(full[:6]), L("POST", creates, 201), L("PUT", part("imp-2", 1), 200), L("POST", commit("imp-2"), 202), full[6]), kind: Published},
+		row{name: "A15 GET failed, replay-eligible", knobs: func(*env) pulsustest.Knobs { return pulsustest.Knobs{LoadFailures: 1} },
+			want: append(slices.Clone(full), L("POST", replay("imp-1"), 202), L("GET", get("imp-1"), 200)), kind: Published},
+		row{name: "A16 GET validated, validate-only", vo: true, want: append(slices.Clone(full[1:6]), full[6]), kind: Validated},
+		row{name: "A17 GET receiving", knobs: func(*env) pulsustest.Knobs {
+			return pulsustest.Knobs{Inject: []pulsustest.Inject{{Match: pulsustest.Match{Method: "GET"}, Status: 200, Body: importBody("receiving")}}}
+		}, want: get181, kind: Retryable},
+	)
+	for _, s := range []string{"staged", "loaded", "ready", "validated"} {
+		rows = append(rows, row{name: "A17 GET " + s, knobs: func(*env) pulsustest.Knobs { return pulsustest.Knobs{HoldAt: s} }, want: get181, kind: Retryable})
+	}
+	rows = append(rows,
+		row{name: "A18 GET failed", knobs: func(*env) pulsustest.Knobs {
+			return pulsustest.Knobs{Failures: []pulsustest.Failure{{RowOrdinal: 1, Column: "BilledCost", Check: "non_null"}}}
+		}, want: full, kind: Failed},
+		row{name: "A18 GET quarantined", knobs: func(e *env) pulsustest.Knobs {
+			return pulsustest.Knobs{HoldAt: "ready", After: func(q pulsustest.Request) {
+				if q.Path == commit("imp-1") {
+					e.st.Update(func(k *pulsustest.Knobs) { k.HoldAt = "" })
+					higher(e)
+				}
+			}}
+		}, want: append(slices.Clone(full[:6]), L("POST", creates, 201), L("PUT", part("imp-2", 1), 200), L("POST", commit("imp-2"), 202), full[6]), kind: Failed},
+		row{name: "A19 at poll_timeout", knobs: func(*env) pulsustest.Knobs { return pulsustest.Knobs{HoldAt: "staged"} }, want: get181, kind: Retryable},
+	)
+	for _, st := range []int{400, 401, 404, 405, 500, 503, 0} {
+		rows = append(rows, row{name: fmt.Sprintf("A20 create %d", st), knobs: func(*env) pulsustest.Knobs {
+			return pulsustest.Knobs{Inject: []pulsustest.Inject{{Match: pulsustest.Match{Method: "POST", Path: creates}, Status: st}}}
+		}, want: append([]string{L("PUT", man(1), 201)}, slices.Repeat([]string{L("POST", creates, st)}, 5)...), kind: Retryable, noID: true})
+	}
+	rows = append(rows, row{name: "A20 create header timeout", mod: func(c *Config) { c.HeaderTimeout = 20 * time.Millisecond },
+		knobs: func(*env) pulsustest.Knobs {
+			return pulsustest.Knobs{Delay: []pulsustest.Delay{{Match: pulsustest.Match{Method: "POST", Path: creates}, D: 200 * time.Millisecond}}}
+		}, want: []string{L("PUT", man(1), 201), L("POST", creates, 201), L("POST", creates, 200), L("POST", creates, 200), L("POST", creates, 200), L("POST", creates, 200)}, kind: Retryable, noID: true})
+	_ = rawStore
+	for _, r := range rows {
+		t.Run(r.name, func(t *testing.T) {
+			e := newEnv(t)
+			d := e.delivery(push5, 2, seqD02, e.m1)
+			if r.pre != nil {
+				r.pre(e, d)
+			}
+			e.st.SetKnobs(pulsustest.Knobs{})
+			if r.knobs != nil {
+				e.st.SetKnobs(r.knobs(e))
+			}
+			e.skip()
+			d.ValidateOnly = r.vo
+			var mods []func(*Config)
+			if r.mod != nil {
+				mods = append(mods, r.mod)
+			}
+			o, log := e.run(e.client(mods...), d)
+			code := map[Kind]int{Published: 0, Unchanged: 0, Validated: 0, Failed: 1, Retryable: 2}[r.kind]
+			wantOutcome(t, o, r.kind, code)
+			eq(t, "requests", log, r.want)
+			wantKeys(t, o, r.noID)
+		})
+	}
+}
+
+// lineKeys are the keys of a stdout line, in order.
+func lineKeys(t *testing.T, line []byte) []string {
+	d := json.NewDecoder(bytes.NewReader(line))
+	d.Token()
+	var keys []string
+	for d.More() {
+		k, _ := d.Token()
+		keys = append(keys, k.(string))
+		var v json.RawMessage
+		d.Decode(&v)
+	}
+	return keys
+}
+
+// wantKeys pins Table C: every key of a kind, in every line of that kind, and
+// an unknown import as null (failed) or absent (retryable), never "".
+func wantKeys(t *testing.T, o Outcome, noID bool) {
+	t.Helper()
+	want := map[Kind]string{
+		Published: "outcome import_id state", Unchanged: "outcome import_id state",
+		Validated: "outcome import_id state control_totals",
+		Failed:    "outcome import_id state reason active_sequence failures failures_total",
+		Retryable: "outcome import_id",
+		Error:     "outcome",
+	}[o.Kind]
+	if o.Kind == Retryable && noID {
+		want = "outcome"
+	}
+	if got := strings.Join(lineKeys(t, o.Line()), " "); got != want {
+		t.Errorf("%s line keys %q, want %q: %s", o.Kind, got, want, o.Line())
+	}
+	var v struct {
+		ImportID      json.RawMessage    `json:"import_id"`
+		Failures      *[]Failure         `json:"failures"`
+		ControlTotals *map[string]Totals `json:"control_totals"`
+	}
+	json.Unmarshal(o.Line(), &v)
+	if strings.Contains(want, "failures") && v.Failures == nil || strings.Contains(want, "control_totals") && v.ControlTotals == nil {
+		t.Errorf("an empty collection encoded as null: %s", o.Line())
+	}
+	switch id := string(v.ImportID); {
+	case !strings.Contains(want, "import_id"):
+	case noID && id != "null":
+		t.Errorf("import_id %s, want null: %s", id, o.Line())
+	case !noID && (len(id) < 3 || id[0] != '"'):
+		t.Errorf("import_id %s, want an ID: %s", id, o.Line())
+	}
+}
+
+func TestDroppedAnswer(t *testing.T) {
+	full := published("imp-1", 201)
+	for k := 1; k <= 7; k++ {
+		t.Run(fmt.Sprint("request ", k), func(t *testing.T) {
+			e := newEnv(t)
+			e.st.SetKnobs(pulsustest.Knobs{Drop: []int{k}})
+			o, log := e.run(e.client(), e.delivery(push5, 2, seqD02, e.m1))
+			wantOutcome(t, o, Published, 0)
+			want := slices.Clone(full[:k])
+			again := full[k-1]
+			switch k {
+			case 1:
+				again = L("PUT", man(1), 200)
+			case 2:
+				again = L("POST", creates, 200)
+			}
+			want = append(append(want, again), full[k:]...)
+			eq(t, "requests", log, want)
+			if e.st.Published(tenant, src) != 1 {
+				t.Errorf("%d publications", e.st.Published(tenant, src))
+			}
+		})
+	}
+	t.Run("replay", func(t *testing.T) {
+		e := newEnv(t)
+		e.st.SetKnobs(pulsustest.Knobs{LoadFailures: 1, Drop: []int{8}})
+		o, log := e.run(e.client(), e.delivery(push5, 2, seqD02, e.m1))
+		wantOutcome(t, o, Published, 0)
+		eq(t, "requests", log, append(slices.Clone(full), L("POST", replay("imp-1"), 202), L("POST", replay("imp-1"), 409), L("GET", get("imp-1"), 200)))
+	})
+	t.Run("a first-try replay 409", func(t *testing.T) {
+		e := newEnv(t)
+		e.st.SetKnobs(pulsustest.Knobs{LoadFailures: 1, Inject: []pulsustest.Inject{{Match: pulsustest.Match{Method: "POST", Path: replay("imp-1")}, Status: 409}}})
+		o, log := e.run(e.client(), e.delivery(push5, 2, seqD02, e.m1))
+		wantOutcome(t, o, Retryable, 2)
+		eq(t, "requests", log, append(slices.Clone(full), slices.Repeat([]string{L("POST", replay("imp-1"), 409)}, 5)...))
+	})
+}
+
+func TestRetries(t *testing.T) {
+	t.Run("an import answer that cannot be decoded", func(t *testing.T) {
+		e := newEnv(t)
+		e.st.SetKnobs(pulsustest.Knobs{Inject: []pulsustest.Inject{{Match: pulsustest.Match{Method: "POST", Path: creates}, Status: 200, Body: []byte(`{"state":`)}}})
+		o, log := e.run(e.client(), e.delivery(push5, 2, seqD02, e.m1))
+		wantOutcome(t, o, Retryable, 2)
+		if n := count(log, "POST "+creates+" 200"); n != 5 || fmt.Sprint(e.clock.Sleeps()) != "[1s 2s 4s 8s]" {
+			t.Errorf("%d creates, sleeps %v", n, e.clock.Sleeps())
+		}
+	})
+	t.Run("a TLS handshake that fails", func(t *testing.T) {
+		e := newEnv(t)
+		hs := httptest.NewTLSServer(e.st) // a certificate the client does not trust
+		defer hs.Close()
+		o, log := e.run(e.client(func(c *Config) { c.URL = hs.URL }), e.delivery(push5, 2, seqD02, e.m1))
+		wantOutcome(t, o, Retryable, 2)
+		if len(log) != 0 || fmt.Sprint(e.clock.Sleeps()) != "[1s 2s 4s 8s]" {
+			t.Errorf("requests %v, sleeps %v", log, e.clock.Sleeps())
+		}
+	})
+	t.Run("no listener", func(t *testing.T) {
+		e := newEnv(t)
+		hs := httptest.NewServer(http.NotFoundHandler())
+		u := hs.URL
+		hs.Close()
+		o, _ := e.run(e.client(func(c *Config) { c.URL = u }), e.delivery(push5, 2, seqD02, e.m1))
+		wantOutcome(t, o, Retryable, 2)
+		if fmt.Sprint(e.clock.Sleeps()) != "[1s 2s 4s 8s]" || !hasEvent(e.logs.String(), "retry") {
+			t.Errorf("sleeps %v", e.clock.Sleeps())
+		}
+	})
+	for _, req := range []struct{ name, method, path string }{
+		{"manifest", "PUT", man(1)}, {"create", "POST", creates}, {"part", "PUT", part("imp-1", 1)},
+		{"commit", "POST", commit("imp-1")}, {"GET", "GET", get("imp-1")}, {"replay", "POST", replay("imp-1")},
+	} {
+		for _, st := range []int{400, 401, 404, 405, 500, 503, 0, 302, 307} {
+			t.Run(fmt.Sprintf("%s %d", req.name, st), func(t *testing.T) {
+				e := newEnv(t)
+				k := pulsustest.Knobs{Inject: []pulsustest.Inject{{Match: pulsustest.Match{Method: req.method, Path: req.path}, Status: st,
+					Header: map[string]string{"Location": "/redirected"}}}}
+				if req.name == "replay" {
+					k.LoadFailures = 1
+				}
+				e.st.SetKnobs(k)
+				o, log := e.run(e.client(), e.delivery(push5, 2, seqD02, e.m1))
+				wantOutcome(t, o, Retryable, 2)
+				if n := count(log, L(req.method, req.path, st)); n != 5 {
+					t.Errorf("%d tries: %v", n, log)
+				}
+				if s := e.clock.Sleeps(); fmt.Sprint(s) != "[1s 2s 4s 8s]" {
+					t.Errorf("sleeps %v", s)
+				}
+				if slices.ContainsFunc(log, func(l string) bool { return strings.Contains(l, "/redirected") }) {
+					t.Errorf("a redirect followed: %v", log)
+				}
+			})
+		}
+	}
+}
+
+// slowFS holds the last byte of part 1 for a while.
+type slowFS struct {
+	parquet.FS
+	hold time.Duration
+}
+
+type slowFile struct {
+	parquet.File
+	hold time.Duration
+	left int64
+}
+
+func (f slowFS) Open(name string) (parquet.File, error) {
+	file, err := f.FS.Open(name)
+	if err != nil || filepath.Base(name) != "part-1.parquet" {
+		return file, err
+	}
+	fi, _ := file.Stat()
+	return &slowFile{File: file, hold: f.hold, left: fi.Size()}, nil
+}
+
+func (f *slowFile) Read(p []byte) (int, error) {
+	if f.left == 1 {
+		time.Sleep(f.hold)
+	}
+	if int64(len(p)) > f.left-1 && f.left > 1 {
+		p = p[:f.left-1]
+	}
+	n, err := f.File.Read(p)
+	f.left -= int64(n)
+	return n, err
+}
+
+func TestTimeouts(t *testing.T) {
+	if c, h, b := NewClient(Config{}).Timeouts(); c != 30*time.Second || h != 120*time.Second || b != 120*time.Second {
+		t.Errorf("defaults %v %v %v", c, h, b)
+	}
+	short := func(c *Config) { c.HeaderTimeout = 50 * time.Millisecond }
+	match := func(method, path string) pulsustest.Match { return pulsustest.Match{Method: method, Path: path} }
+	t.Run("header timeout on create", func(t *testing.T) {
+		e := newEnv(t)
+		e.st.SetKnobs(pulsustest.Knobs{Delay: []pulsustest.Delay{{Match: match("POST", creates), D: 200 * time.Millisecond}}})
+		o, log := e.run(e.client(short), e.delivery(push5, 2, seqD02, e.m1))
+		wantOutcome(t, o, Retryable, 2)
+		if n := count(log, "POST "+creates+" "); n != 5 {
+			t.Errorf("%d creates", n)
+		}
+	})
+	t.Run("a slow upload is not a header timeout", func(t *testing.T) {
+		e := newEnv(t)
+		d := e.delivery(push5, 2, seqD02, e.m1)
+		d.Parts.FS = slowFS{FS: parquet.OS, hold: 200 * time.Millisecond}
+		o, log := e.run(e.client(short), d)
+		wantOutcome(t, o, Published, 0)
+		if n := count(log, "PUT "+part("imp-1", 1)+" "); n != 1 {
+			t.Errorf("%d part 1 requests", n)
+		}
+	})
+	t.Run("header timeout after a part", func(t *testing.T) {
+		e := newEnv(t)
+		e.st.SetKnobs(pulsustest.Knobs{Delay: []pulsustest.Delay{{Match: match("PUT", part("imp-1", 1)), D: 200 * time.Millisecond}}})
+		o, log := e.run(e.client(short), e.delivery(push5, 2, seqD02, e.m1))
+		wantOutcome(t, o, Retryable, 2)
+		if n := count(log, "PUT "+part("imp-1", 1)+" "); n != 5 {
+			t.Errorf("%d part 1 requests", n)
+		}
+	})
+	t.Run("body timeout", func(t *testing.T) {
+		e := newEnv(t)
+		e.st.SetKnobs(pulsustest.Knobs{Stall: []pulsustest.Match{match("POST", creates)}})
+		o, log := e.run(e.client(func(c *Config) { c.BodyTimeout = 50 * time.Millisecond }), e.delivery(push5, 2, seqD02, e.m1))
+		wantOutcome(t, o, Retryable, 2)
+		if n := count(log, "POST "+creates+" "); n != 5 {
+			t.Errorf("%d creates", n)
+		}
+	})
+	t.Run("a status-only answer is acted on without its body", func(t *testing.T) {
+		e := newEnv(t)
+		e.st.SetKnobs(pulsustest.Knobs{Stall: []pulsustest.Match{match("PUT", part("imp-1", 1)), match("PUT", man(1)), match("POST", commit("imp-1"))}})
+		o, log := e.run(e.client(func(c *Config) { c.BodyTimeout = 50 * time.Millisecond }), e.delivery(push5, 2, seqD02, e.m1))
+		wantOutcome(t, o, Published, 0)
+		eq(t, "requests", log, published("imp-1", 201))
+	})
+	t.Run("a trickled body is read", func(t *testing.T) {
+		e := newEnv(t)
+		e.st.SetKnobs(pulsustest.Knobs{Trickle: []pulsustest.Trickle{{Match: match("GET", get("imp-1")), Pieces: 10, Gap: 20 * time.Millisecond}}})
+		o, log := e.run(e.client(func(c *Config) { c.BodyTimeout = 50 * time.Millisecond }), e.delivery(push5, 2, seqD02, e.m1))
+		wantOutcome(t, o, Published, 0)
+		if n := count(log, "GET "); n != 1 {
+			t.Errorf("%d GETs", n)
+		}
+	})
+	wall := func(c *Config) { c.Clock, c.PollTimeout = WallClock, 300*time.Millisecond }
+	for _, c := range []struct {
+		name  string
+		pre   bool
+		knobs pulsustest.Knobs
+	}{
+		{"every GET stalls", false, pulsustest.Knobs{Stall: []pulsustest.Match{match("GET", "")}}},
+		{"the replay stalls", false, pulsustest.Knobs{LoadFailures: 1, Stall: []pulsustest.Match{match("POST", replay("imp-1"))}}},
+		{"A8's replay stalls", true, pulsustest.Knobs{Stall: []pulsustest.Match{match("POST", replay("imp-1"))}}},
+		{"a retry wait crosses the deadline", false, pulsustest.Knobs{Inject: []pulsustest.Inject{{Match: match("GET", ""), Status: 503}}}},
+	} {
+		t.Run("poll_timeout: "+c.name, func(t *testing.T) {
+			e := newEnv(t)
+			d := e.delivery(push5, 2, seqD02, e.m1)
+			if c.pre {
+				e.registerRaw(e.m1)
+				e.st.SetKnobs(pulsustest.Knobs{LoadFailures: 1})
+				e.rawUpload(d, idD02, 1, seqD02, true)
+			}
+			e.st.SetKnobs(c.knobs)
+			start := time.Now()
+			o, _ := e.run(e.client(wall), d)
+			wantOutcome(t, o, Retryable, 2)
+			if el := time.Since(start); el > time.Second {
+				t.Errorf("took %v", el)
+			}
+		})
+	}
+}
+
+func TestTransient(t *testing.T) {
+	e := newEnv(t)
+	e.st.SetKnobs(pulsustest.Knobs{Inject: []pulsustest.Inject{{Match: pulsustest.Match{Method: "PUT", Path: part("imp-1", 2), Times: 1}, Status: 503}}})
+	o, log := e.run(e.client(), e.delivery(push5, 2, seqD02, e.m1))
+	wantOutcome(t, o, Published, 0)
+	full := published("imp-1", 201)
+	eq(t, "requests", log, append(append(slices.Clone(full[:3]), L("PUT", part("imp-1", 2), 503)), full[3:]...))
+	if s := e.clock.Sleeps(); fmt.Sprint(s) != "[1s]" {
+		t.Errorf("sleeps %v", s)
+	}
+}
+
+func TestBadChecksum(t *testing.T) {
+	e := newEnv(t)
+	e.st.SetKnobs(pulsustest.Knobs{Corrupt: 2})
+	o, log := e.run(e.client(), e.delivery(push5, 2, seqD02, e.m1))
+	wantOutcome(t, o, Published, 0)
+	full := published("imp-1", 201)
+	eq(t, "requests", log, append(append(slices.Clone(full[:3]), L("PUT", part("imp-1", 2), 400)), full[3:]...))
+}
+
+// heldAnswer generates an import answer as it is read: receiving, parts_held 1…last.
+type heldAnswer struct {
+	next, last uint64
+	buf        []byte
+	done       bool
+}
+
+func (h *heldAnswer) Read(p []byte) (int, error) {
+	for len(h.buf) < len(p) && !h.done {
+		switch {
+		case h.next == 0:
+			h.buf = append(h.buf, `{"import_id":"imp-1","state":"receiving","rows_per_part":1,"parts_held":[`...)
+			h.next = 1
+		case h.next <= h.last:
+			if h.next > 1 {
+				h.buf = append(h.buf, ',')
+			}
+			h.buf = fmt.Appendf(h.buf, "%d", h.next)
+			h.next++
+		default:
+			h.buf = append(h.buf, "]}"...)
+			h.done = true
+		}
+	}
+	if len(h.buf) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(p, h.buf)
+	h.buf = h.buf[n:]
+	return n, nil
+}
+
+func TestHeldWalk(t *testing.T) {
+	var sent []uint64
+	err := WalkHeld(bufio.NewReader(&heldAnswer{last: 4999998}), parquet.OS, t.TempDir(), 5000000, func(n uint64) error {
+		sent = append(sent, n)
+		return nil
+	})
+	if err != nil || fmt.Sprint(sent) != "[4999999 5000000]" {
+		t.Errorf("sent %v, %v", sent, err)
+	}
+	dir := t.TempDir()
+	collect := func(answer string) ([]uint64, error) {
+		var sent []uint64
+		err := WalkHeld(strings.NewReader(answer), parquet.OS, dir, 3, func(n uint64) error { sent = append(sent, n); return nil })
+		return sent, err
+	}
+	if s, err := collect(`{"state":"receiving","parts_held":[1,2]}`); err != nil || fmt.Sprint(s) != "[3]" {
+		t.Errorf("held [1 2]: %v %v", s, err)
+	}
+	if s, err := collect(`{"state":"receiving"}`); err != nil || fmt.Sprint(s) != "[1 2 3]" {
+		t.Errorf("an answer without parts_held, in the same directory: %v %v", s, err)
+	}
+}
+
+// failFS fails one operation on a local file of a push: part 1's file or descriptor, or the held parts file.
+type failFS struct {
+	parquet.FS
+	op string
+}
+
+type failFile struct {
+	parquet.File
+	op   string
+	data []byte // for "held short": the file's bytes, cut
+}
+
+func (f failFile) Write(p []byte) (int, error) {
+	if f.op == "held write" {
+		return 0, fmt.Errorf("write refused")
+	}
+	return f.File.Write(p)
+}
+
+func (f failFile) Close() error {
+	err := f.File.Close()
+	if f.op == "held close" {
+		return fmt.Errorf("close refused")
+	}
+	return err
+}
+
+func (f *failFile) Read(p []byte) (int, error) {
+	switch f.op {
+	case "held read", "part read", "descriptor read":
+		return 0, fmt.Errorf("read refused")
+	case "part late read":
+		time.Sleep(100 * time.Millisecond)
+		return 0, fmt.Errorf("read refused")
+	case "held short":
+		if len(f.data) == 0 {
+			return 0, io.EOF
+		}
+		n := copy(p, f.data)
+		f.data = f.data[n:]
+		return n, nil
+	}
+	return f.File.Read(p)
+}
+
+func (f *failFile) Stat() (os.FileInfo, error) {
+	if f.op == "part stat" {
+		return nil, fmt.Errorf("stat refused")
+	}
+	return f.File.Stat()
+}
+
+// which is the op a file of this base name fails, or "".
+func (f failFS) which(base string) string {
+	switch {
+	case base == "held" && strings.HasPrefix(f.op, "held "):
+	case base == "part-1.parquet" && strings.HasPrefix(f.op, "part "):
+	case base == "part-1.sha256" && strings.HasPrefix(f.op, "descriptor "):
+	default:
+		return ""
+	}
+	return f.op
+}
+
+func (f failFS) Create(name string) (parquet.File, error) {
+	op := f.which(filepath.Base(name))
+	if op == "held create" {
+		return nil, fmt.Errorf("create refused")
+	}
+	file, err := f.FS.Create(name)
+	if err != nil {
+		return nil, err
+	}
+	return &failFile{File: file, op: op}, nil
+}
+
+func (f failFS) Open(name string) (parquet.File, error) {
+	op := f.which(filepath.Base(name))
+	if op == "held open" || op == "part open" || op == "descriptor open" {
+		return nil, fmt.Errorf("open refused")
+	}
+	file, err := f.FS.Open(name)
+	if err != nil {
+		return file, err
+	}
+	ff := &failFile{File: file, op: op}
+	if op == "held short" {
+		b, _ := io.ReadAll(file)
+		ff.data = b[:len(b)-3]
+	}
+	return ff, nil
+}
+
+func (f failFS) Remove(name string) error {
+	if f.which(filepath.Base(name)) == "held remove" {
+		return fmt.Errorf("remove refused")
+	}
+	return f.FS.Remove(name)
+}
+
+// hasEvent reports whether a log holds an event of this name.
+func hasEvent(logs, msg string) bool {
+	for _, l := range strings.Split(logs, "\n") {
+		var m struct{ Msg string }
+		if json.Unmarshal([]byte(l), &m) == nil && m.Msg == msg {
+			return true
+		}
+	}
+	return false
+}
+
+// TestLocalErrors pins Table A's local rows of a push: each an error outcome
+// (exit 3) with the input event, never retried and never a resend of a held part.
+func TestLocalErrors(t *testing.T) {
+	check := func(t *testing.T, e *env, o Outcome) {
+		t.Helper()
+		wantOutcome(t, o, Error, 3)
+		if string(o.Line()) != `{"outcome":"error"}`+"\n" || !hasEvent(e.logs.String(), "input") {
+			t.Errorf("line %s, input event %v", o.Line(), hasEvent(e.logs.String(), "input"))
+		}
+	}
+	for _, u := range []string{"http://bad host", "http://:9000", "ftp://h", ""} {
+		t.Run("the destination "+u, func(t *testing.T) {
+			e := newEnv(t)
+			o, log := e.run(e.client(func(c *Config) { c.URL = u }), e.delivery(push5, 2, seqD02, e.m1))
+			check(t, e, o)
+			eq(t, "requests", log, nil)
+		})
+	}
+	// The held parts file: the create's answer holds [1]; nothing more may be sent.
+	for _, op := range []string{"held remove", "held create", "held write", "held close", "held open", "held read", "held short"} {
+		t.Run(op, func(t *testing.T) {
+			e := newEnv(t)
+			d := e.delivery(push5, 2, seqD02, e.m1)
+			e.registerRaw(e.m1)
+			e.rawUpload(d, idD02, 1, seqD02, false)
+			e.st.ForgetPart("imp-1", 2)
+			e.st.ForgetPart("imp-1", 3)
+			e.skip()
+			d.Parts.FS = failFS{FS: parquet.OS, op: op}
+			o, log := e.run(e.client(), d)
+			check(t, e, o)
+			eq(t, "requests", log, []string{L("PUT", man(1), 200), L("POST", creates, 200)})
+		})
+	}
+	// Part 1's file and descriptor: one try at most, never five.
+	for _, op := range []string{"part open", "part read", "part stat", "descriptor open", "descriptor read"} {
+		t.Run(op, func(t *testing.T) {
+			e := newEnv(t)
+			d := e.delivery(push5, 2, seqD02, e.m1)
+			d.Parts.FS = failFS{FS: parquet.OS, op: op}
+			o, log := e.run(e.client(), d)
+			check(t, e, o)
+			if n := count(log, "PUT "+part("imp-1", 1)); n > 1 || len(e.clock.Sleeps()) != 0 {
+				t.Errorf("%d tries of part 1, sleeps %v", n, e.clock.Sleeps())
+			}
+		})
+	}
+	// PulsusDB refuses the part before reading it, while the file's read is still to fail:
+	// the error is recorded on one goroutine and read on another (run with -race).
+	t.Run("a refusal while the part file fails", func(t *testing.T) {
+		e := newEnv(t)
+		hs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == "PUT" && strings.Contains(r.URL.Path, "/parts/") {
+				w.WriteHeader(409)
+				return
+			}
+			e.st.ServeHTTP(w, r)
+		}))
+		defer hs.Close()
+		d := e.delivery(push5, 2, seqD02, e.m1)
+		d.Parts.FS = failFS{FS: parquet.OS, op: "part late read"}
+		o, _ := e.run(e.client(func(c *Config) { c.URL = hs.URL }), d)
+		if o.Kind != Failed && o.Kind != Error {
+			t.Errorf("outcome %+v", o)
+		}
+		time.Sleep(200 * time.Millisecond) // the late read ends while the test still runs
+	})
+	t.Run("a respool that fails", func(t *testing.T) {
+		e := newEnv(t)
+		e.registerRaw(e.m1)
+		body := fmt.Sprintf(`{"delivery_id":%q,"dataset":"CostAndUsage","scope":["A","202611","2026-11-15"],"correction_style":"replacement","sequence":[1,1794758400000000,4200],"mapping_version":1,"focus_version":"1.5","format":"parquet","rows_per_part":1,"part_count":5,"row_count":5,"content_hash":%q,"control_totals":%s}`, idD02, hash5, totals5)
+		e.raw("POST", creates, []byte(body))
+		e.skip()
+		d := e.delivery(push5, 2, seqD02, e.m1)
+		d.Respool = func(context.Context, uint64) (*parquet.Spooled, error) { return nil, fmt.Errorf("respool refused") }
+		o, log := e.run(e.client(), d)
+		check(t, e, o)
+		eq(t, "requests", log, []string{L("PUT", man(1), 200), L("POST", creates, 200)})
+	})
+}
+
+func TestImportCheckFailed(t *testing.T) {
+	e := newEnv(t)
+	fails := []pulsustest.Failure{{RowOrdinal: 7, Column: "BilledCost", Check: "non_null"}}
+	for i := 0; i < 150; i++ {
+		fails = append(fails, pulsustest.Failure{RowOrdinal: uint64(100 + i), Column: "EffectiveCost", Check: "precision"})
+	}
+	e.st.SetKnobs(pulsustest.Knobs{Failures: fails})
+	o, _ := e.run(e.client(), e.delivery(push5, 2, seqD02, e.m1))
+	wantOutcome(t, o, Failed, 1)
+	var got []pulsustest.Failure
+	for _, l := range strings.Split(strings.TrimSpace(e.logs.String()), "\n") {
+		var r struct {
+			Msg, Column, Check string
+			Level              string
+			Row                uint64 `json:"row_ordinal"`
+		}
+		json.Unmarshal([]byte(l), &r)
+		if r.Msg == "import check" {
+			if r.Level != "ERROR" {
+				t.Errorf("level %s", r.Level)
+			}
+			got = append(got, pulsustest.Failure{RowOrdinal: r.Row, Column: r.Column, Check: r.Check})
+		}
+	}
+	if !slices.Equal(got, fails) {
+		t.Errorf("%d import check lines", len(got))
+	}
+	if len(o.Failures) != 100 || o.FailuresTotal != 151 || o.Failures[0] != (Failure{7, "BilledCost", "non_null"}) || o.Failures[99].RowOrdinal != 198 {
+		t.Errorf("failures %d total %d", len(o.Failures), o.FailuresTotal)
+	}
+	if !strings.Contains(string(o.Line()), `"failures_total":151`) {
+		t.Errorf("line %.200s", o.Line())
+	}
+}
+
+func TestReplay(t *testing.T) {
+	e := newEnv(t)
+	e.st.SetKnobs(pulsustest.Knobs{LoadFailures: 1})
+	o, log := e.run(e.client(), e.delivery(push5, 2, seqD02, e.m1))
+	wantOutcome(t, o, Published, 0)
+	if n := count(log, "POST "+replay("imp-1")); n != 1 {
+		t.Errorf("%d replays", n)
+	}
+	e = newEnv(t)
+	e.st.SetKnobs(pulsustest.Knobs{LoadFailures: 10000})
+	o, log = e.run(e.client(), e.delivery(push5, 2, seqD02, e.m1))
+	wantOutcome(t, o, Retryable, 2)
+	if g, r := count(log, "GET "), count(log, "POST "+replay("imp-1")); g != 181 || r != 180 {
+		t.Errorf("%d GETs, %d replays", g, r)
+	}
+}
+
+func TestPollTimeout(t *testing.T) {
+	e := newEnv(t)
+	e.st.SetKnobs(pulsustest.Knobs{HoldAt: "ready"})
+	o, log := e.run(e.client(), e.delivery(push5, 2, seqD02, e.m1))
+	wantOutcome(t, o, Retryable, 2)
+	if g := count(log, "GET "); g != 181 {
+		t.Errorf("%d GETs", g)
+	}
+	if s := e.clock.Sleeps(); len(s) != 180 || s[0] != PollEvery {
+		t.Errorf("%d sleeps", len(s))
+	}
+}
+
+func TestRespool(t *testing.T) {
+	e := newEnv(t)
+	e.registerRaw(e.m1)
+	one := e.delivery(push5, 1, seqD02, e.m1)
+	body := fmt.Sprintf(`{"delivery_id":%q,"dataset":"CostAndUsage","scope":["A","202611","2026-11-15"],"correction_style":"replacement","sequence":[1,1794758400000000,4200],"mapping_version":1,"focus_version":"1.5","format":"parquet","rows_per_part":1,"part_count":5,"row_count":5,"content_hash":%q,"control_totals":%s}`, idD02, hash5, totals5)
+	if st, b := e.raw("POST", creates, []byte(body)); st != 201 {
+		t.Fatalf("%d %s", st, b)
+	}
+	_ = one
+	e.skip()
+	o, log := e.run(e.client(), e.delivery(push5, 2, seqD02, e.m1))
+	wantOutcome(t, o, Published, 0)
+	want := []string{L("PUT", man(1), 200), L("POST", creates, 200)}
+	for n := 1; n <= 5; n++ {
+		want = append(want, L("PUT", part("imp-1", n), 200))
+	}
+	eq(t, "requests", log, append(want, L("POST", commit("imp-1"), 202), L("GET", get("imp-1"), 200)))
+}
+
+func TestCommitMissingParts(t *testing.T) {
+	full := published("imp-1", 201)
+	resume := []string{L("POST", commit("imp-1"), 409), L("POST", creates, 200), L("PUT", part("imp-1", 2), 200), L("POST", commit("imp-1"), 202), L("GET", get("imp-1"), 200)}
+	t.Run("part 2 forgotten once", func(t *testing.T) {
+		e := newEnv(t)
+		e.st.SetKnobs(pulsustest.Knobs{Forget: []pulsustest.Forget{{Part: 2}}})
+		o, log := e.run(e.client(), e.delivery(push5, 2, seqD02, e.m1))
+		wantOutcome(t, o, Published, 0)
+		eq(t, "requests", log, append(slices.Clone(full[:5]), resume...))
+	})
+	t.Run("a 409 body past 64 KiB", func(t *testing.T) {
+		e := newEnv(t)
+		big := `{"status":"error","errorType":"conflict","error":"parts missing","pad":"` + strings.Repeat("x", 70000) + `","missing_parts":[2]}`
+		e.st.SetKnobs(pulsustest.Knobs{Forget: []pulsustest.Forget{{Part: 2}},
+			Inject: []pulsustest.Inject{{Match: pulsustest.Match{Method: "POST", Path: commit("imp-1"), Times: 1}, Status: 409, Body: []byte(big)}}})
+		o, log := e.run(e.client(), e.delivery(push5, 2, seqD02, e.m1))
+		wantOutcome(t, o, Published, 0)
+		eq(t, "requests", log, append(slices.Clone(full[:5]), resume...))
+	})
+	t.Run("a 409 whose body is cut short", func(t *testing.T) {
+		e := newEnv(t)
+		e.st.SetKnobs(pulsustest.Knobs{Forget: []pulsustest.Forget{{Part: 2}}, Stall: []pulsustest.Match{{Method: "POST", Path: commit("imp-1"), Times: 1}}})
+		o, log := e.run(e.client(func(c *Config) { c.BodyTimeout = 50 * time.Millisecond }), e.delivery(push5, 2, seqD02, e.m1))
+		wantOutcome(t, o, Published, 0)
+		eq(t, "requests", log, append(slices.Clone(full[:5]), resume...))
+	})
+	t.Run("part 2 forgotten on every receipt", func(t *testing.T) {
+		e := newEnv(t)
+		e.st.SetKnobs(pulsustest.Knobs{Forget: []pulsustest.Forget{{Part: 2, Every: true}}})
+		o, log := e.run(e.client(), e.delivery(push5, 2, seqD02, e.m1))
+		wantOutcome(t, o, Retryable, 2)
+		if n := count(log, "POST "+creates); n != 5 {
+			t.Errorf("%d creates: %v", n, log)
+		}
+		if im, _ := e.st.Import("imp-1"); im.State != "receiving" {
+			t.Errorf("import %s", im.State)
+		}
+	})
+}
+
+func TestPartConflict(t *testing.T) {
+	e := newEnv(t)
+	other, _ := spool(t, parquet.OS, "../../testdata/v122.csv", 2)
+	p, _ := other.Part(1)
+	b, _ := os.ReadFile(p.Path)
+	e.st.SetKnobs(pulsustest.Knobs{After: func(q pulsustest.Request) {
+		if q.Path == creates {
+			e.raw("PUT", part("imp-1", 1), b, "X-Pulsus-Part-SHA256", p.SHA256)
+		}
+	}})
+	o, log := e.run(e.client(), e.delivery(push5, 2, seqD02, e.m1))
+	wantOutcome(t, o, Failed, 1)
+	eq(t, "requests", log, []string{L("PUT", man(1), 201), L("POST", creates, 201), L("PUT", part("imp-1", 1), 200), L("PUT", part("imp-1", 1), 409)})
+	if o.Reason != "part_conflict" {
+		t.Errorf("reason %q", o.Reason)
+	}
+}
+
+// headerOnly is push5.csv's header alone.
+func headerOnly(t *testing.T) string {
+	head, _ := os.ReadFile(push5)
+	p := filepath.Join(t.TempDir(), "empty.csv")
+	os.WriteFile(p, head[:bytes.IndexByte(head, '\n')+1], 0o600)
+	return p
+}
+
+func TestEmptyDelivery(t *testing.T) {
+	e := newEnv(t)
+	p := headerOnly(t)
+	var create []byte
+	e.st.SetKnobs(pulsustest.Knobs{After: func(q pulsustest.Request) {
+		if q.Path == creates {
+			create = q.Body
+		}
+	}})
+	o, log := e.run(e.client(), e.delivery(p, 2, seqD02, e.m1))
+	wantOutcome(t, o, Published, 0)
+	eq(t, "requests", log, []string{L("PUT", man(1), 201), L("POST", creates, 201), L("POST", commit("imp-1"), 202), L("GET", get("imp-1"), 200)})
+	for _, s := range []string{`"part_count":0`, `"row_count":0`, `"content_hash":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"`, `"control_totals":{}`} {
+		if !bytes.Contains(create, []byte(s)) {
+			t.Errorf("create %s lacks %s", create, s)
+		}
+	}
+}
+
+var _ = http.MethodGet
+
+// TestDestinations pins Table B: every form of the base URL, accepted or
+// refused by the one parser, and the request URL a push sends.
+func TestDestinations(t *testing.T) {
+	const path = "/api/v1/cost/sources/gcp-main/imports"
+	for _, c := range []struct{ base, want string }{
+		{"https://p.example", "https://p.example" + path},
+		{"https://p.example/", "https://p.example" + path},
+		{"https://p.example///", "https://p.example" + path},
+		{"https://p.example/pulsus", "https://p.example/pulsus" + path},
+		{"https://p.example/pulsus/", "https://p.example/pulsus" + path},
+		{"https://p.example/pulsus//", "https://p.example/pulsus" + path},
+		{"http://p.example:9000", "http://p.example:9000" + path},
+		{"http://[::1]:9000/", "http://[::1]:9000" + path},
+		{"http://[2001:db8::1]", "http://[2001:db8::1]" + path},
+		{"HTTPS://P.example", "https://P.example" + path},
+		{"http://:9000", ""},
+		{"http://", ""},
+		{"https:///pulsus", ""},
+		{"http://agent:pw@p.example", ""},
+		{"http://agent@p.example", ""},
+		{"https://p.example/?x=1", ""},
+		{"https://p.example/?", ""},
+		{"https://p.example/#top", ""},
+		{"https://p.example/#", ""},
+		{"ftp://p.example", ""},
+		{"p.example:9000", ""},
+		{"p.example", ""},
+		{"https:p.example", ""},
+		{"http://[::1", ""},
+		{"http://p.example:99999", ""},
+		{"http://p.example:0", ""},
+		{"https://p.example/a%2F", "https://p.example/a%2F" + path},
+		{"https://p.example/a%2F/", "https://p.example/a%2F" + path},
+		{"https://p.example/a%2Fb/", "https://p.example/a%2Fb" + path},
+		{"", ""},
+	} {
+		d, err := ParseDestination(c.base)
+		switch {
+		case c.want == "" && err == nil:
+			t.Errorf("%q accepted: %s", c.base, d.URL(path))
+		case c.want != "" && err != nil:
+			t.Errorf("%q refused: %v", c.base, err)
+		case c.want != "" && d.URL(path) != c.want:
+			t.Errorf("%q: %s, want %s", c.base, d.URL(path), c.want)
+		}
+	}
+	// Each accepted form reaches PulsusDB: at its root and under a path prefix.
+	for _, c := range []struct{ prefix, suffix string }{{"", "/"}, {"", "//"}, {"/pulsus", ""}, {"/pulsus", "/"}} {
+		t.Run("base"+c.prefix+c.suffix, func(t *testing.T) {
+			e := newEnv(t)
+			var h http.Handler = e.st
+			if c.prefix != "" {
+				h = http.StripPrefix(c.prefix, e.st)
+			}
+			hs := httptest.NewServer(h)
+			defer hs.Close()
+			o, log := e.run(e.client(func(cfg *Config) { cfg.URL = hs.URL + c.prefix + c.suffix }), e.delivery(push5, 2, seqD02, e.m1))
+			wantOutcome(t, o, Published, 0)
+			eq(t, "requests", log, published("imp-1", 201))
+		})
+	}
+	// An identifier is one escaped path segment.
+	e := newEnv(t)
+	e.st.AddSource(tenant, "a/b c")
+	d := e.delivery(push5, 2, seqD02, e.m1)
+	d.Source = "a/b c"
+	o, log := e.run(e.client(), d)
+	wantOutcome(t, o, Published, 0)
+	if len(log) == 0 || log[0] != "PUT /api/v1/cost/sources/a/b c/manifests/1 201" {
+		t.Errorf("requests %v", log)
+	}
+}
+
+// TestPollSchedule pins Table D: when each GET and replay of step 4 is sent,
+// on the fake clock. A14: GETs keep a fixed 10 s schedule. A15: after a
+// replay, whoever asked for it, the next GET is 10 s after the replay's
+// answer, and the fixed schedule goes on from there.
+func TestPollSchedule(t *testing.T) {
+	never := time.Duration(-1)
+	for _, c := range []struct {
+		name     string
+		took     time.Duration // each GET and replay takes this long
+		timeout  time.Duration // poll_timeout; 0 the default
+		publish  time.Duration // a GET sent at or after this sees the import published; never: it stays ready
+		loadFail int           // replay-eligible failures before a load succeeds
+		byCreate bool          // the import is failed and replay-eligible before the create
+		want     string        // requests from the start of step 4, in seconds; R a replay
+		kind     Kind
+	}{
+		{"D1 zero-length requests", 0, 0, 25 * time.Second, 0, false, "G0 G10 G20 G30", Published},
+		{"D2 3-second requests keep the fixed schedule", 3 * time.Second, 25 * time.Second, 18 * time.Second, 0, false, "G0 G10 G20", Published},
+		{"D3 a replay requested by the create", 3 * time.Second, 0, 0, 1, true, "R0 G13", Unchanged},
+		{"D4 a replay requested by a GET", 3 * time.Second, 0, 0, 1, false, "G0 R3 G16", Published},
+		{"D5 two replays", 3 * time.Second, 0, 0, 2, false, "G0 R3 G16 R19 G32", Published},
+		{"D6 the fixed schedule goes on from the replay", 3 * time.Second, 0, 40 * time.Second, 1, false, "G0 R3 G16 G26 G36 G46", Published},
+		{"D7 publication just before the timeout", 0, 30 * time.Second, 30 * time.Second, 0, false, "G0 G10 G20 G30", Published},
+		{"D8 publication just after the timeout", 0, 30 * time.Second, 31 * time.Second, 0, false, "G0 G10 G20 G30", Retryable},
+		{"D9 poll_timeout crossed mid-wait", 3 * time.Second, 25 * time.Second, never, 0, false, "G0 G10 G20", Retryable},
+		{"D10 poll_timeout crossed mid-wait after a replay", 3 * time.Second, 12 * time.Second, never, 1, false, "G0 R3", Retryable},
+		{"D11 a replay-eligible failure at the timeout is not replayed", 0, 20 * time.Second, 0, 100, false, "G0 R0 G10 R10 G20", Retryable},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			e := newEnv(t)
+			d := e.delivery(push5, 2, seqD02, e.m1)
+			if c.byCreate {
+				e.registerRaw(e.m1)
+				e.st.SetKnobs(pulsustest.Knobs{LoadFailures: c.loadFail})
+				e.rawUpload(d, idD02, 1, seqD02, true)
+			}
+			start := e.clock.Now()
+			var got []string
+			k := pulsustest.Knobs{LoadFailures: c.loadFail, After: func(q pulsustest.Request) {
+				if q.Method == "GET" || strings.HasSuffix(q.Path, "/replay") {
+					tag := "G"
+					if q.Method == "POST" {
+						tag = "R"
+					}
+					got = append(got, fmt.Sprintf("%s%d", tag, e.clock.Now().Sub(start)/time.Second))
+					e.clock.Advance(c.took)
+				}
+			}}
+			if c.byCreate {
+				k.LoadFailures = 0
+			}
+			if c.publish != 0 {
+				k.HoldAt = "ready"
+				k.Release = func() bool { return c.publish != never && e.clock.Now().Sub(start) >= c.publish }
+			}
+			e.st.SetKnobs(k)
+			o, _ := e.run(e.client(func(cfg *Config) { cfg.PollTimeout = c.timeout }), d)
+			if o.Kind != c.kind {
+				t.Errorf("outcome %s, want %s", o.Kind, c.kind)
+			}
+			if g := strings.Join(got, " "); g != c.want {
+				t.Errorf("requests %s, want %s", g, c.want)
+			}
+			// A push that cannot GET again before poll_timeout ends without waiting past it.
+			if end := e.clock.Now().Sub(start); c.kind == Retryable && end > c.timeout+c.took {
+				t.Errorf("ended at %v, past poll_timeout %v", end, c.timeout)
+			}
+		})
+	}
+}
