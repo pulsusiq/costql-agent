@@ -1,0 +1,3 @@
+# Accepted findings. One [[accepted]] per finding: id (the scanner's own id), package, reason, recorded,
+# expires. An expired entry stops applying, so its finding fails the gate again until renewed or fixed.
+# None today.

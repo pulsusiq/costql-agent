@@ -9,8 +9,10 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"math"
 	"path/filepath"
 
+	"github.com/pulsusiq/costql-agent/internal/closing"
 	"github.com/pulsusiq/costql-agent/internal/focus"
 )
 
@@ -56,7 +58,7 @@ func Spool(ctx context.Context, fs FS, dir string, cols []focus.Column, rowsPerP
 	var cur *open
 	fail := func(err error) (*Spooled, error) {
 		if cur != nil {
-			cur.f.Close()
+			err = closing.With(err, cur.f)
 		}
 		return nil, err
 	}
@@ -124,8 +126,7 @@ func (s *Spooled) close(p *open) error {
 		return err
 	}
 	if _, err := fmt.Fprintf(d, "%s %d\n", hex.EncodeToString(p.sum.Sum(nil)), p.rows); err != nil {
-		d.Close()
-		return err
+		return closing.With(err, d)
 	}
 	if err := d.Close(); err != nil {
 		return err
@@ -135,13 +136,13 @@ func (s *Spooled) close(p *open) error {
 }
 
 // Part reads part n's descriptor and size.
-func (s *Spooled) Part(n int) (Part, error) {
+func (s *Spooled) Part(n int) (_ Part, err error) {
 	p := Part{N: n, Path: s.path(n, "parquet")}
 	d, err := s.FS.Open(s.path(n, "sha256"))
 	if err != nil {
 		return Part{}, err
 	}
-	defer d.Close()
+	defer closing.Into(&err, d)
 	if _, err := fmt.Fscanf(d, "%64s %d\n", &p.SHA256, &p.Rows); err != nil {
 		return Part{}, fmt.Errorf("part %d descriptor: %w", n, err)
 	}
@@ -149,13 +150,29 @@ func (s *Spooled) Part(n int) (Part, error) {
 	if err != nil {
 		return Part{}, err
 	}
-	defer f.Close()
+	defer closing.Into(&err, f)
 	fi, err := f.Stat()
 	if err != nil {
 		return Part{}, err
 	}
 	p.Size = fi.Size()
 	return p, nil
+}
+
+// Total is Count as the wire numbers parts: 1…Total.
+func (s *Spooled) Total() uint64 {
+	if s.Count < 0 {
+		return 0
+	}
+	return uint64(s.Count)
+}
+
+// Index is wire part number n as a part of this spool; an error outside 1…Total.
+func (s *Spooled) Index(n uint64) (int, error) {
+	if n == 0 || n > s.Total() || n > math.MaxInt {
+		return 0, fmt.Errorf("part %d: the spool holds parts 1 to %d", n, s.Count)
+	}
+	return int(n), nil
 }
 
 // Open opens part n's file.

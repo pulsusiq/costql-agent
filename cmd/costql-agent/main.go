@@ -18,6 +18,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/pulsusiq/costql-agent/internal/closing"
 	"github.com/pulsusiq/costql-agent/internal/config"
 	"github.com/pulsusiq/costql-agent/internal/focus"
 	"github.com/pulsusiq/costql-agent/internal/focusfile"
@@ -62,12 +63,16 @@ func run(ctx context.Context, args []string, e env) int {
 	log := obs.NewLogger(e.stderr)
 	var o push.Outcome
 	if len(args) == 0 || args[0] != "push" {
-		fmt.Fprintln(e.stderr, "usage: costql-agent push --config <file> --source <id> --manifest <file> --scope <keys> --sequence <numbers> [--validate-only] <file>.csv")
+		if _, err := fmt.Fprintln(e.stderr, "usage: costql-agent push --config <file> --source <id> --manifest <file> --scope <keys> --sequence <numbers> [--validate-only] <file>.csv"); err != nil {
+			log.Error("usage", "error", err.Error())
+		}
 		o = inputError(log, errors.New("no command: push is the only one"))
 	} else {
 		o = pushFile(ctx, args[1:], e, log)
 	}
-	e.stdout.Write(o.Line())
+	if _, err := e.stdout.Write(o.Line()); err != nil {
+		log.Error("outcome line", "error", err.Error())
+	}
 	log.Info("outcome", "outcome", o.Kind, "import_id", o.ImportID)
 	return o.ExitCode()
 }
@@ -133,18 +138,20 @@ func pushFile(ctx context.Context, args []string, e env, log *slog.Logger) push.
 		return inputError(log, err)
 	}
 	if err := e.fs.MkdirAll(cfg.SpoolDir, 0o700); err != nil {
-		rd.Close()
-		return inputError(log, err)
+		return inputError(log, closing.With(err, rd))
 	}
 	dir, err := e.fs.MkdirTemp(cfg.SpoolDir, "push-")
 	if err != nil {
-		rd.Close()
-		return inputError(log, err)
+		return inputError(log, closing.With(err, rd))
 	}
-	defer e.fs.RemoveAll(dir)
+	defer func() {
+		if err := e.fs.RemoveAll(dir); err != nil {
+			log.Error(obs.Input, "spool_dir", dir, "error", err.Error())
+		}
+	}()
 	sum := focus.NewSummary(rd.Columns())
 	sp, err := parquet.Spool(ctx, e.fs, dir, rd.Columns(), cfg.MaxRowsPerPart, rd.Next, sum)
-	rd.Close()
+	err = closing.With(err, rd)
 	if err != nil {
 		if ctx.Err() != nil {
 			return push.Outcome{Kind: push.Retryable}
@@ -153,7 +160,7 @@ func pushFile(ctx context.Context, args []string, e env, log *slog.Logger) push.
 	}
 	d := &push.Delivery{Source: *source, Dataset: focus.CostAndUsage, Scope: list(*scopeFlag), Sequence: seq, Manifest: man,
 		ValidateOnly: *validateOnly, RowCount: sum.Rows(), ContentHash: sum.ContentHash(), Totals: sum.Totals(), Parts: sp}
-	d.Respool = func(ctx context.Context, rowsPerPart uint64) (*parquet.Spooled, error) {
+	d.Respool = func(ctx context.Context, rowsPerPart uint64) (out *parquet.Spooled, err error) {
 		if err := d.Parts.Remove(); err != nil {
 			return nil, err
 		}
@@ -161,7 +168,7 @@ func pushFile(ctx context.Context, args []string, e env, log *slog.Logger) push.
 		if err != nil {
 			return nil, err
 		}
-		defer rd.Close()
+		defer closing.Into(&err, rd)
 		return parquet.Spool(ctx, e.fs, dir, rd.Columns(), rowsPerPart, rd.Next, focus.NewSummary(rd.Columns()))
 	}
 	client := push.NewClient(push.Config{URL: cfg.PulsusDB.URL, Tenant: cfg.PulsusDB.Tenant, Username: cfg.PulsusDB.Username,

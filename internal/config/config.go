@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -68,7 +69,7 @@ type file struct {
 
 // Load reads and checks a configuration file; unknown keys are refused.
 func Load(path string) (*Config, error) {
-	b, err := os.ReadFile(path)
+	b, err := os.ReadFile(filepath.Clean(path))
 	if err != nil {
 		return nil, err
 	}
@@ -90,8 +91,7 @@ func Load(path string) (*Config, error) {
 	if _, err := push.ParseDestination(c.PulsusDB.URL); err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
-	switch {
-	case c.MaxRowsPerPart == 0:
+	if c.MaxRowsPerPart == 0 {
 		return nil, fmt.Errorf("%s: max_rows_per_part must be at least 1", path)
 	}
 	for i, s := range f.Sources {
@@ -101,7 +101,7 @@ func Load(path string) (*Config, error) {
 		c.Sources = append(c.Sources, Source{ID: s.ID, Provider: s.Provider, Interval: or(s.Interval, DefaultInterval), Settings: s.Settings})
 	}
 	if p := c.PulsusDB.PasswordFile; p != "" {
-		pw, err := os.ReadFile(p)
+		pw, err := os.ReadFile(filepath.Clean(p))
 		if err != nil {
 			return nil, fmt.Errorf("%s: pulsusdb.password_file: %w", path, err)
 		}

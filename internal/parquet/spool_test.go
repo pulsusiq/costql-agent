@@ -17,6 +17,7 @@ import (
 	pq "github.com/parquet-go/parquet-go"
 	"github.com/parquet-go/parquet-go/format"
 
+	"github.com/pulsusiq/costql-agent/internal/closing/closetest"
 	"github.com/pulsusiq/costql-agent/internal/dec"
 	"github.com/pulsusiq/costql-agent/internal/focus"
 	"github.com/pulsusiq/costql-agent/internal/focusfile"
@@ -43,7 +44,7 @@ func fileSource(t *testing.T, path string) ([]focus.Column, func() (focus.Row, e
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { r.Close() })
+	t.Cleanup(func() { closetest.Close(t, r) })
 	return r.Columns(), r.Next
 }
 
@@ -83,8 +84,8 @@ func TestSplit(t *testing.T) {
 				if want := fmt.Sprintf("%s %d\n", hex.EncodeToString(sum[:]), p.Rows); string(desc) != want || p.SHA256 != hex.EncodeToString(sum[:]) || p.Size != int64(len(b)) {
 					t.Errorf("part %d: descriptor %q, want %q; %+v", n, desc, want, p)
 				}
-				if f := openParquet(t, b); f.NumRows() != int64(p.Rows) {
-					t.Errorf("part %d holds %d rows, descriptor %d", n, f.NumRows(), p.Rows)
+				if rows := openParquet(t, b).NumRows(); rows < 0 || uint64(rows) != p.Rows {
+					t.Errorf("part %d holds %d rows, descriptor %d", n, rows, p.Rows)
 				}
 				got = append(got, p.Rows)
 			}
@@ -228,7 +229,7 @@ func canonical(t *testing.T, b []byte) []string {
 	f := openParquet(t, b)
 	fields := f.Schema().Fields()
 	rd := pq.NewReader(f)
-	defer rd.Close()
+	defer closetest.Close(t, rd)
 	var out []string
 	buf := make([]pq.Row, 16)
 	for {

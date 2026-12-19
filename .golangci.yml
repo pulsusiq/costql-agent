@@ -1,0 +1,11 @@
+version: "2"
+linters:
+  default: standard            # includes govet, staticcheck, errcheck, ineffassign, unused
+  enable: [gosec, bodyclose, noctx]
+  settings:
+    gosec: { severity: low, confidence: low }
+run:
+  timeout: 5m
+issues:
+  max-issues-per-linter: 0     # report every finding, not the first 50 of each linter
+  max-same-issues: 0

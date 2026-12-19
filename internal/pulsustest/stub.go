@@ -5,9 +5,11 @@ package pulsustest
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math/big"
@@ -454,7 +456,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	fl, _ := w.(http.Flusher)
 	switch {
 	case stall:
-		w.Write(a.body[:len(a.body)/2])
+		if _, err := w.Write(a.body[:len(a.body)/2]); err != nil {
+			return // the client has gone; nothing is left to answer
+		}
 		fl.Flush()
 		<-ctx.Done()
 	case trickle != nil && trickle.Pieces > 1:
@@ -467,18 +471,22 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 			}
-			w.Write(a.body[off:min(off+size, len(a.body))])
+			if _, err := w.Write(a.body[off:min(off+size, len(a.body))]); err != nil {
+				return // the client has gone; nothing is left to answer
+			}
 			fl.Flush()
 		}
 	default:
-		w.Write(a.body)
+		if _, err := w.Write(a.body); err != nil {
+			return // the client has gone; nothing is left to answer
+		}
 	}
 }
 
 func closeConn(w http.ResponseWriter) {
 	if hj, ok := w.(http.Hijacker); ok {
 		if c, _, err := hj.Hijack(); err == nil {
-			c.Close()
+			_ = c.Close() // dropping the connection is the answer: a failed close has dropped it too
 		}
 	}
 }
@@ -943,8 +951,8 @@ func (s *Server) publish(im *imp) {
 }
 
 // Do sends one raw request to a stub and returns its status and body; hdr is name, value pairs.
-func Do(base, tenant, method, path string, body []byte, hdr ...string) (int, []byte, error) {
-	req, err := http.NewRequest(method, base+path, bytes.NewReader(body))
+func Do(ctx context.Context, base, tenant, method, path string, body []byte, hdr ...string) (_ int, _ []byte, err error) {
+	req, err := http.NewRequestWithContext(ctx, method, base+path, bytes.NewReader(body))
 	if err != nil {
 		return 0, nil, err
 	}
@@ -958,7 +966,11 @@ func Do(base, tenant, method, path string, body []byte, hdr ...string) (int, []b
 	if err != nil {
 		return 0, nil, err
 	}
-	defer r.Body.Close()
+	defer func() {
+		if cerr := r.Body.Close(); cerr != nil {
+			err = errors.Join(err, cerr)
+		}
+	}()
 	b, err := io.ReadAll(r.Body)
 	return r.StatusCode, b, err
 }

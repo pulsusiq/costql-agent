@@ -18,11 +18,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pulsusiq/costql-agent/internal/closing/closetest"
 	"github.com/pulsusiq/costql-agent/internal/focus"
 	"github.com/pulsusiq/costql-agent/internal/focusfile"
 	"github.com/pulsusiq/costql-agent/internal/manifest"
 	"github.com/pulsusiq/costql-agent/internal/parquet"
 	"github.com/pulsusiq/costql-agent/internal/pulsustest"
+	"github.com/pulsusiq/costql-agent/internal/testfs"
 )
 
 const (
@@ -46,7 +48,7 @@ const (
 	creates = "/api/v1/cost/sources/gcp-main/imports"
 )
 
-func man(v int) string             { return fmt.Sprintf("/api/v1/cost/sources/gcp-main/manifests/%d", v) }
+func man(v uint64) string          { return fmt.Sprintf("/api/v1/cost/sources/gcp-main/manifests/%d", v) }
 func part(id string, n int) string { return "/api/v1/cost/imports/" + id + fmt.Sprintf("/parts/%d", n) }
 func commit(id string) string      { return "/api/v1/cost/imports/" + id + "/commit" }
 func get(id string) string         { return "/api/v1/cost/imports/" + id }
@@ -133,7 +135,7 @@ func spool(t *testing.T, fs parquet.FS, path string, r uint64) (*parquet.Spooled
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer rd.Close()
+	defer closetest.Close(t, rd)
 	sum := focus.NewSummary(rd.Columns())
 	sp, err := parquet.Spool(context.Background(), fs, t.TempDir(), rd.Columns(), r, rd.Next, sum)
 	if err != nil {
@@ -169,7 +171,7 @@ func (e *env) skip() { e.mark = len(e.st.Log()) }
 
 func (e *env) raw(method, path string, body []byte, hdr ...string) (int, []byte) {
 	e.t.Helper()
-	st, b, err := pulsustest.Do(e.hs.URL, tenant, method, path, body, hdr...)
+	st, b, err := pulsustest.Do(e.t.Context(), e.hs.URL, tenant, method, path, body, hdr...)
 	if err != nil {
 		e.t.Fatal(err)
 	}
@@ -199,7 +201,9 @@ func (e *env) rawUpload(d *Delivery, id string, mv uint64, seq []uint64, doCommi
 	var im struct {
 		ID string `json:"import_id"`
 	}
-	json.Unmarshal(b, &im)
+	if err := json.Unmarshal(b, &im); err != nil && st == 201 {
+		e.t.Fatalf("create: %v (%s)", err, b)
+	}
 	if st != 201 {
 		return im.ID
 	}
@@ -216,7 +220,7 @@ func (e *env) rawUpload(d *Delivery, id string, mv uint64, seq []uint64, doCommi
 
 func (e *env) registerRaw(m manifest.Manifest) {
 	e.t.Helper()
-	if st, b := e.raw("PUT", man(int(m.MappingVersion)), m.Bytes); st != 201 && st != 200 {
+	if st, b := e.raw("PUT", man(m.MappingVersion), m.Bytes); st != 201 && st != 200 {
 		e.t.Fatalf("manifest %d: %d %s", m.MappingVersion, st, b)
 	}
 }
@@ -730,14 +734,22 @@ func TestClassification(t *testing.T) {
 
 // lineKeys are the keys of a stdout line, in order.
 func lineKeys(t *testing.T, line []byte) []string {
+	t.Helper()
 	d := json.NewDecoder(bytes.NewReader(line))
-	d.Token()
+	if _, err := d.Token(); err != nil {
+		t.Fatalf("%v: %s", err, line)
+	}
 	var keys []string
 	for d.More() {
-		k, _ := d.Token()
+		k, err := d.Token()
+		if err != nil {
+			t.Fatalf("%v: %s", err, line)
+		}
 		keys = append(keys, k.(string))
 		var v json.RawMessage
-		d.Decode(&v)
+		if err := d.Decode(&v); err != nil {
+			t.Fatalf("%v: %s", err, line)
+		}
 	}
 	return keys
 }
@@ -764,7 +776,9 @@ func wantKeys(t *testing.T, o Outcome, noID bool) {
 		Failures      *[]Failure         `json:"failures"`
 		ControlTotals *map[string]Totals `json:"control_totals"`
 	}
-	json.Unmarshal(o.Line(), &v)
+	if err := json.Unmarshal(o.Line(), &v); err != nil {
+		t.Fatalf("%v: %s", err, o.Line())
+	}
 	if strings.Contains(want, "failures") && v.Failures == nil || strings.Contains(want, "control_totals") && v.ControlTotals == nil {
 		t.Errorf("an empty collection encoded as null: %s", o.Line())
 	}
@@ -1282,7 +1296,9 @@ func TestImportCheckFailed(t *testing.T) {
 			Level              string
 			Row                uint64 `json:"row_ordinal"`
 		}
-		json.Unmarshal([]byte(l), &r)
+		if err := json.Unmarshal([]byte(l), &r); err != nil {
+			t.Fatalf("log line %q: %v", l, err)
+		}
 		if r.Msg == "import check" {
 			if r.Level != "ERROR" {
 				t.Errorf("level %s", r.Level)
@@ -1411,9 +1427,7 @@ func TestPartConflict(t *testing.T) {
 // headerOnly is push5.csv's header alone.
 func headerOnly(t *testing.T) string {
 	head, _ := os.ReadFile(push5)
-	p := filepath.Join(t.TempDir(), "empty.csv")
-	os.WriteFile(p, head[:bytes.IndexByte(head, '\n')+1], 0o600)
-	return p
+	return testfs.Write(t, t.TempDir(), "empty.csv", head[:bytes.IndexByte(head, '\n')+1])
 }
 
 func TestEmptyDelivery(t *testing.T) {

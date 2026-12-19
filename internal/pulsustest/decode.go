@@ -11,12 +11,13 @@ import (
 	"github.com/gowebpki/jcs"
 	"github.com/parquet-go/parquet-go"
 	"github.com/parquet-go/parquet-go/format"
+	"github.com/pulsusiq/costql-agent/internal/closing"
 )
 
 // partDigests decodes a Parquet part with parquet-go's generic reader, never the
 // agent's code, and returns each row's digest; it adds each billing currency's
 // BilledCost and EffectiveCost to sums.
-func partDigests(b []byte, sums map[string][2]*big.Int) ([][32]byte, error) {
+func partDigests(b []byte, sums map[string][2]*big.Int) (_ [][32]byte, err error) {
 	f, err := parquet.OpenFile(bytes.NewReader(b), int64(len(b)))
 	if err != nil {
 		return nil, err
@@ -30,7 +31,7 @@ func partDigests(b []byte, sums map[string][2]*big.Int) ([][32]byte, error) {
 	ec, hasEC := col["EffectiveCost"]
 	cur, hasCur := col["BillingCurrency"]
 	rd := parquet.NewReader(f)
-	defer rd.Close()
+	defer closing.Into(&err, rd)
 	var out [][32]byte
 	buf := make([]parquet.Row, 64)
 	for {

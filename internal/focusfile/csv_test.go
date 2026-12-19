@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/pulsusiq/costql-agent/internal/closing"
+	"github.com/pulsusiq/costql-agent/internal/closing/closetest"
 	"github.com/pulsusiq/costql-agent/internal/focus"
 )
 
@@ -17,7 +19,7 @@ func summarise(t *testing.T, path string) *focus.Summary {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer r.Close()
+	defer closetest.Close(t, r)
 	s := focus.NewSummary(r.Columns())
 	for {
 		row, err := r.Next()
@@ -64,12 +66,12 @@ func TestCSVValues(t *testing.T) {
 	if c := r0.Columns(); len(c) != 2 || c[1].Name != "ChargePeriodStart" {
 		t.Errorf("columns %+v", c)
 	}
-	r0.Close()
+	closetest.Close(t, r0)
 	r, err := Open(write(t, "\ufeffChargePeriodStart,BilledCost,x_A\n2026-11-15T10:00:00.5Z,,\n"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer r.Close()
+	defer closetest.Close(t, r)
 	cols := r.Columns()
 	if len(cols) != 3 || cols[0].Name != "BilledCost" || cols[1].Name != "ChargePeriodStart" || cols[2].Name != "x_A" {
 		t.Fatalf("columns %+v", cols)
@@ -122,12 +124,12 @@ func TestCSVErrors(t *testing.T) {
 	}
 }
 
-func readAll(body string, t *testing.T) error {
+func readAll(body string, t *testing.T) (err error) {
 	r, err := Open(write(t, body))
 	if err != nil {
 		return err
 	}
-	defer r.Close()
+	defer closing.Into(&err, r)
 	for {
 		if _, err := r.Next(); err != nil {
 			if err == io.EOF {
