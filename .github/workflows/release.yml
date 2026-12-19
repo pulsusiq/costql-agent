@@ -19,18 +19,8 @@ jobs:
         with: { persist-credentials: false, sparse-checkout: .github/release-targets.json, sparse-checkout-cone-mode: false }
       - id: targets
         run: echo "include=$(jq -c . .github/release-targets.json)" >> "$GITHUB_OUTPUT"
-  ancestry:  # every job that builds or pushes needs only this, not each other's artifacts
-    runs-on: ubuntu-latest
-    permissions: { contents: read }
-    steps:
-      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
-        with: { egress-policy: audit }
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { fetch-depth: 0, persist-credentials: false }
-      - name: Tag ancestry (release only from main)
-        run: git merge-base --is-ancestor HEAD origin/main
   build:
-    needs: [ancestry, targets]
+    needs: [on-main, targets]
     strategy: { fail-fast: false, matrix: { include: "${{ fromJSON(needs.targets.outputs.include) }}" } }
     runs-on: ubuntu-latest
     permissions: { contents: read }
@@ -46,7 +36,7 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with: { name: "packages-${{ matrix.arch }}", path: "dist/costql-agent-*.tar.gz", if-no-files-found: error }
   image:
-    needs: [ancestry, targets]
+    needs: [on-main, targets]
     strategy:
       fail-fast: false
       matrix:
@@ -112,8 +102,8 @@ jobs:
     with: { mode: release }
   reproduce:
     # runs whenever the tag is authorized, even if one architecture's build failed: it needs only the amd64 archive
-    needs: [ancestry, build]
-    if: ${{ !cancelled() && needs.ancestry.result == 'success' }}
+    needs: [on-main, build]
+    if: ${{ !cancelled() && needs.on-main.result == 'success' }}
     runs-on: ubuntu-latest
     outputs: { result: "${{ steps.result.outputs.json }}" }
     permissions: { contents: read }
@@ -145,11 +135,13 @@ jobs:
         with: { name: reproducible, path: out/reproducible.json, if-no-files-found: warn }
   publish:
     # no checkout: nothing from the tag runs with these grants. It needs every gate: the full build, the index,
-    # the scans and the rebuild. outputs.verified is set only once this attempt's self-verification passed.
+    # the scans and the rebuild. outputs.verified is set only once this attempt's self-verification passed. It
+    # writes nothing to the Release: security-publish attaches what it verified.
     needs: [build, index, security, reproduce]
     runs-on: ubuntu-latest
-    outputs: { verified: "${{ steps.verified.outputs.attempt }}" }
-    permissions: { contents: write, packages: write, id-token: write, attestations: write }
+    # verified: the attempt that verified; release-files: the id of the files it verified, for security-publish
+    outputs: { verified: "${{ steps.verified.outputs.attempt }}", release-files: "${{ steps.files.outputs.artifact-id }}" }
+    permissions: { contents: read, packages: write, id-token: write, attestations: write }
     env:
       GH_TOKEN: ${{ github.token }}
       IMAGE: ghcr.io/pulsusiq/costql-agent
@@ -188,63 +180,25 @@ jobs:
           sha256sum -c SHA256SUMS
       - id: verified  # the attempt that verified: a rerun of failed jobs reuses this output, so the writer compares it
         run: echo "attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
-      - name: The Release, created once and filled (a rerun finishes a failed upload)
-        working-directory: dist
-        run: |
-          set +e -uo pipefail  # each failure is handled and named below; every file gets its turn
-          # create it; "already exists" (an earlier attempt) is expected, any other failure is named and fails the
-          # job after the uploads below are still tried
-          rc=0
-          if ! gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes --verify-tag 2> "$RUNNER_TEMP/create.err"; then
-            if grep -Eqi "already[ _]exists" "$RUNNER_TEMP/create.err"; then echo "the Release exists already (an earlier attempt)"
-            else echo "::error::the Release could not be created: $(head -c 300 "$RUNNER_TEMP/create.err")"; rc=1; fi
-          fi
-          # each file on its own, as part 4d attaches the security results: left alone when attached whole and
-          # identical; uploaded plainly when absent; when a different or incomplete copy is attached, staged (a
-          # NAME.newK already holding this copy is used as it is, else the first NAME.newK not taken; no upload
-          # ever replaces an attached file) and swapped in (old deleted, staged renamed) only once it is there. An attached signature bundle
-          # that verifies the SHA256SUMS being published, with this workflow's identity, is kept (a rerun signs
-          # again, with new bytes). Without the asset list, plain uploads only: nothing is replaced.
-          remote="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$GITHUB_REF_NAME" --jq '.assets[] | "\(.id) \(.name) \(.state) \(.digest // "-")"')" ||
-            { echo "::error::the Release's assets could not be listed: uploading without replacing anything"; rc=1; remote=""; }
-          old() { awk -v n="$1" '$2 == n' <<< "$remote" | head -n1; }
-          same() { [ "$(old "$1" | cut -d' ' -f3-)" = "uploaded sha256:$(sha256sum < "$1" | cut -d' ' -f1)" ]; }
-          kept_bundle() {  # 0: the attached bundle verifies, keep it; 1: replace it; 2: it could not be read, keep it
-            [ "$(old SHA256SUMS.sigstore.json | cut -d' ' -f3)" = uploaded ] && same SHA256SUMS || return 1
-            d="$(mktemp -d)"
-            gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --pattern SHA256SUMS.sigstore.json --dir "$d" || return 2
-            cosign verify-blob SHA256SUMS --bundle "$d/SHA256SUMS.sigstore.json" --certificate-oidc-issuer "$ISSUER" --certificate-identity "$IDENTITY" > /dev/null
-          }
-          for f in costql-agent-*.tar.gz SHA256SUMS SHA256SUMS.sigstore.json; do
-            if same "$f"; then echo "$f attached already, whole"; continue; fi
-            if [ "$f" = SHA256SUMS.sigstore.json ]; then
-              k=0; kept_bundle || k=$?
-              [ "$k" = 0 ] && { echo "$f attached already, verified"; continue; }
-              [ "$k" = 2 ] && { echo "::error::the attached $f could not be read to verify it: left as it is"; rc=1; continue; }
-            fi
-            o="$(old "$f")"
-            if [ -z "$o" ]; then gh release upload "$GITHUB_REF_NAME" "$f" --repo "$GITHUB_REPOSITORY" || { echo "::error::upload failed: $f"; rc=1; }; continue; fi
-            d="$(sha256sum < "$f" | cut -d' ' -f1)"; stage=""; n=""
-            while read -r id nm st dg; do case "$nm" in "$f.new"*) [ "$st $dg" = "uploaded sha256:$d" ] && { stage="$nm"; n="$id"; };; esac; done <<< "$remote"
-            if [ -n "$stage" ]; then echo "$f already staged as $stage: used as it is"
-            else
-              stage="$f.new"; i=1; while awk -v n="$stage" '$2 == n {f=1} END {exit !f}' <<< "$remote"; do i=$((i + 1)); stage="$f.new$i"; done
-              cp "$f" "$stage"
-              if ! gh release upload "$GITHUB_REF_NAME" "$stage" --repo "$GITHUB_REPOSITORY"; then echo "::error::upload failed: $f (what is attached is kept)"; rc=1; continue; fi
-              n="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$GITHUB_REF_NAME" --jq ".assets[] | select(.name == \"$stage\") | .id")" || n=""
-            fi
-            [ -n "$n" ] && gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/assets/${o%% *}" > /dev/null &&
-              gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/assets/$n" -f "name=$f" > /dev/null ||
-              { echo "::error::$f not swapped in: the attached copy, or this one as $stage, is what readers get"; rc=1; }
-          done
-          exit $rc
+      # the files the Release carries, verified above, for security-publish to attach: the one job that writes to
+      # the Release, with the one keep-stage-replace rule (no checkout runs with these grants either)
+      - id: files
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-files
+          path: |
+            dist/costql-agent-*.tar.gz
+            dist/SHA256SUMS
+            dist/SHA256SUMS.sigstore.json
+          if-no-files-found: error
+          overwrite: true
 
   # The security report, and its publication to the Release (the same jobs as PulsusDB's, parts 4a, 4c and 4d).
   security-report:
     # the bundle's id (empty if it was not stored), and the attempt that made it: a rerun of failed jobs reuses
     # both, so publication says whose results it attaches
     outputs: { bundle-id: "${{ steps.bundle.outputs.artifact-id }}", attempt: "${{ github.run_attempt }}" }
-    needs: [ancestry, build, image, security, index, publish, reproduce]  # each named by the report if it fails
+    needs: [on-main, build, image, security, index, publish, reproduce]  # each named by the report if it fails
     if: ${{ !cancelled() && github.event_name == 'push' }}
     runs-on: ubuntu-latest
     permissions: { contents: read, security-events: read }
@@ -305,9 +259,9 @@ jobs:
       - name: Report and VEX
         if: ${{ !cancelled() && steps.co.outcome == 'success' }}
         run: >-
-          ci/security/release-report.py in out --ecosystem go --tag "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY"
+          ci/security/release-report.py in out --ecosystem "$(ci/security/detect.sh ecosystem)" --tag "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY"
           --image ghcr.io/pulsusiq/costql-agent --index-digest "$INDEX_DIGEST"
-          --held "ancestry=${{ needs.ancestry.result }}" --held "build=${{ needs.build.result }}" --held "image=${{ needs.image.result }}"
+          --held "on-main=${{ needs.on-main.result }}" --held "build=${{ needs.build.result }}" --held "image=${{ needs.image.result }}"
           --held "security=${{ needs.security.result }}" --held "index=${{ needs.index.result }}"
           --held "reproduce=${{ needs.reproduce.result }}" --held "publish=${{ needs.publish.result }}"
       - name: Report in the run summary
@@ -335,9 +289,9 @@ jobs:
         with: { name: security-report, path: out/, if-no-files-found: warn }
 
   on-main:
-    # the event's commit is on main: the one thing that lets security-publish hold contents: write. Read-only
-    # here, so nothing with that grant runs for a tag outside main (packages checks the same, but a failed
-    # package smoke test must not keep the security section from being this run's)
+    # the event's commit is on main: decided here only, read-only, and every job that builds, packages or
+    # publishes for a tag needs it (build, image, reproduce, security-publish), so nothing with a write grant
+    # runs for a tag outside main
     if: ${{ !cancelled() && github.event_name == 'push' }}
     runs-on: ubuntu-latest
     permissions: { contents: read }
@@ -381,6 +335,27 @@ jobs:
       - if: ${{ !cancelled() }}
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with: { pattern: "security-binary-*", path: in/ }
+      # the release files publish verified in this attempt (by id), attached by the step below like every
+      # other file; an attached signature bundle that verifies the SHA256SUMS being published is kept
+      - if: ${{ !cancelled() && needs.publish.outputs.release-files != '' }}
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with: { artifact-ids: "${{ needs.publish.outputs.release-files }}", path: in/release-files, merge-multiple: true }
+      - uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3.9.1
+      - name: Keep an attached signature bundle that verifies
+        if: ${{ !cancelled() }}
+        env:
+          IDENTITY: https://github.com/pulsusiq/costql-agent/.github/workflows/release.yml@${{ github.ref }}
+          ISSUER: https://token.actions.githubusercontent.com
+        run: |
+          # a rerun signs again, with new bytes: the attached bundle is kept (this one not attached) when the
+          # attached SHA256SUMS is this one and its bundle verifies it with this workflow's identity
+          d="$(mktemp -d)"; f=in/release-files
+          [ -s "$f/SHA256SUMS" ] && [ -s "$f/SHA256SUMS.sigstore.json" ] || exit 0
+          gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --pattern SHA256SUMS --pattern SHA256SUMS.sigstore.json --dir "$d" 2> /dev/null || exit 0
+          if cmp -s "$d/SHA256SUMS" "$f/SHA256SUMS" &&
+             cosign verify-blob "$f/SHA256SUMS" --bundle "$d/SHA256SUMS.sigstore.json" --certificate-oidc-issuer "$ISSUER" --certificate-identity "$IDENTITY" > /dev/null; then
+            echo "the attached signature bundle verifies this SHA256SUMS: kept"; rm "$f/SHA256SUMS.sigstore.json"
+          fi
       - name: Attach to the Release
         if: ${{ !cancelled() }}
         run: |
@@ -398,7 +373,8 @@ jobs:
           declare -A have sum from expect avail; files=(); work="$(mktemp -d)"; mkdir -p publish-out
           from[SECURITY-SHA256SUMS]=log  # printed there (and kept as the security-publish-checksums artifact)
           while read -r h n; do sum[$n]="$h"; done < "$out/assets/SECURITY-SHA256SUMS" 2>/dev/null
-          for f in "$out"/assets/* "$in"/security-source/* "$in"/security-image-*/* "$in"/security-binary-*/*; do
+          # the release files publish verified (in/release-files, where a release has them) go the same way
+          for f in "$out"/assets/* "$in"/security-source/* "$in"/security-image-*/* "$in"/security-binary-*/* "$in"/release-files/*; do
             b="$(basename "$f")"
             if [ -d "$f" ] && [ -n "$(ls -A "$f" 2>/dev/null)" ] && [ -z "${have[$b.tar.gz]:-}" ]; then  # a directory (licence texts) goes as one archive
               a="$work/$(basename "$(dirname "$f")")"; mkdir -p "$a"  # kept under its scan artifact's name, for the notes

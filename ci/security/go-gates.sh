@@ -18,8 +18,8 @@ case "$gate" in
         python3 "$repo/ci/security/accepted.py" govulncheck "$repo/security/accepted.toml" "$o" ;;
   licences) go-licenses check ./... --allowed_licenses=AGPL-3.0,Apache-2.0,MIT,BSD-2-Clause,BSD-3-Clause,ISC,Zlib,0BSD,CC0-1.0,Unlicense,BSL-1.0,MPL-2.0 ;;
   inventory) mkdir -p out; rc=0
-        go-licenses report ./... > "out/go-licences-linux-$arch.csv" || rc=1
-        go-licenses save ./... --save_path "out/go-licence-texts-linux-$arch" --ignore "$(go list -m)" || rc=1
+        go-licenses report ./... > "out/licences-linux-$arch.csv" || rc=1
+        go-licenses save ./... --save_path "out/licence-texts-linux-$arch" --ignore "$(go list -m)" || rc=1
         exit $rc ;;
   *) echo "go-gates.sh: unknown gate $gate" >&2; exit 2 ;;
 esac

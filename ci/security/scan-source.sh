@@ -6,8 +6,10 @@ cd "$(dirname "$0")/../.."; mkdir -p out; rc=0
 run() { echo "::group::$1"; "${@:2}" || { echo "::error::$1 failed"; rc=1; }; echo "::endgroup::"; }
 run "gates fail on planted input" ci/security/self_test_full.sh
 run "accepted file" ci/security/accepted.py lint security/accepted.toml
-if [ -f go.mod ]; then
-  for a in amd64 arm64; do
+# whether there is a Go module: the detect job's answer (GO_MODULE), else ci/security/detect.sh, its owner;
+# the architectures: the release targets
+if [ "${GO_MODULE:-$(ci/security/detect.sh go)}" = true ]; then
+  for a in $(jq -r '.[].arch' .github/release-targets.json); do
     for g in vuln licences inventory; do run "Go $g ($a)" ci/security/go-gates.sh "$g" "$a"; done
   done
 else echo "no go.mod yet: Go scans skipped"; fi

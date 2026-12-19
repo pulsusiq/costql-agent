@@ -1,6 +1,6 @@
 # PR security checks (design §1). Every check runs even if an earlier one failed. Whether the
-# repository has a Go module is decided once, by has-go; every Go check reads its answer. Go itself
-# is the version go.mod names.
+# repository has a Go module, or a Dockerfile, is decided once, by ci/security/detect.sh in has-go; every
+# check reads its answer. Go itself is the version go.mod names.
 name: security-pr
 on:
   pull_request:
@@ -23,11 +23,7 @@ jobs:
         with: { fetch-depth: 0, persist-credentials: false }
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with: { go-version-file: go.mod, cache: false }
-      - run: ci/security/install-tools.sh gitleaks zizmor actionlint hadolint golangci-lint
-      - env: { GOBIN: "${{ runner.temp }}/bin" }
-        run: |
-          go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
-          go install github.com/google/go-licenses/v2@v2.0.1
+      - run: ci/security/install-tools.sh gitleaks zizmor actionlint hadolint golangci-lint govulncheck go-licenses
       - name: Each gate fails on its planted input
         run: ci/security/self_test.sh
       - name: Full-scan scripts carry on after a failure
@@ -49,7 +45,7 @@ jobs:
         if: ${{ !cancelled() && needs.has-go.outputs.go == 'true' }}
         run: |
           rc=0
-          for a in amd64 arm64; do for g in lint vuln licences; do ci/security/go-gates.sh "$g" "$a" || rc=1; done; done
+          for a in $(jq -r '.[].arch' .github/release-targets.json); do for g in lint vuln licences; do ci/security/go-gates.sh "$g" "$a" || rc=1; done; done
           exit $rc
       - name: Secrets in this change
         if: ${{ !cancelled() }}
@@ -67,19 +63,19 @@ jobs:
         if: ${{ !cancelled() }}
         run: actionlint -shellcheck= -pyflakes=
       - name: Dockerfile lint
-        if: ${{ !cancelled() && hashFiles('Dockerfile') != '' }}
+        if: ${{ !cancelled() && needs.has-go.outputs.docker == 'true' }}
         run: hadolint Dockerfile
   has-go:
     runs-on: ubuntu-latest
     permissions: { contents: read }
-    outputs: { go: "${{ steps.go.outputs.go }}" }
+    outputs: { go: "${{ steps.go.outputs.go }}", docker: "${{ steps.go.outputs.docker }}" }
     steps:
       - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with: { egress-policy: audit }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
       - id: go
-        run: if [ -f go.mod ]; then echo go=true; else echo go=false; fi >> "$GITHUB_OUTPUT"
+        run: ci/security/detect.sh >> "$GITHUB_OUTPUT"
   codeql-actions:
     name: codeql (actions)
     runs-on: ubuntu-latest
