@@ -1,0 +1,181 @@
+# Full scan (design §2): called by security-nightly.yml now, and by the release workflow once part 4
+# adds it (mode release). Every job scans and uploads its results even if a scan failed.
+name: security-full
+on:
+  workflow_call:
+    inputs:
+      mode: { type: string, required: true }   # release | nightly
+permissions: {}
+jobs:
+  # What the scans cover, each from its one owner: the release targets (.github/release-targets.json) and
+  # this ecosystem's SBOM package type (the release report's ECOSYSTEMS row).
+  targets:
+    runs-on: ubuntu-latest
+    permissions: { contents: read }
+    outputs:
+      include: ${{ steps.targets.outputs.include }}
+      pkg-type: ${{ steps.targets.outputs.pkg-type }}
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with: { egress-policy: audit }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }  # whole: detect.sh reads the root files (detect.sh inputs)
+      - id: targets
+        run: |
+          echo "include=$(jq -c . .github/release-targets.json)" >> "$GITHUB_OUTPUT"
+          echo "pkg-type=$(ci/security/release-report.py --field "$(ci/security/detect.sh ecosystem)" package_type)" >> "$GITHUB_OUTPUT"
+  source:
+    needs: [detect]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    permissions: { contents: read }
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with: { egress-policy: audit }
+      - if: ${{ !cancelled() }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { fetch-depth: 0, persist-credentials: false }
+      - if: ${{ !cancelled() }}
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with: { go-version-file: go.mod, cache: false }
+      - if: ${{ !cancelled() }}
+        run: ci/security/install-tools.sh gitleaks syft grype govulncheck go-licenses
+      - if: ${{ !cancelled() }}
+        env: { GO_MODULE: "${{ needs.detect.outputs.go }}" }  # the detect job's answer, as codeql (go) reads it
+        run: ci/security/scan-source.sh
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with: { name: security-source, path: out/, if-no-files-found: warn }
+  detect:
+    runs-on: ubuntu-latest
+    permissions: { contents: read }
+    outputs: { go: "${{ steps.d.outputs.go }}", docker: "${{ steps.d.outputs.docker }}" }
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with: { egress-policy: audit }
+      - if: ${{ !cancelled() }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - if: ${{ !cancelled() }}
+        id: d
+        run: ci/security/detect.sh >> "$GITHUB_OUTPUT"
+  codeql-actions:
+    name: codeql (actions)
+    runs-on: ubuntu-latest
+    permissions: { contents: read, security-events: write }
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with: { egress-policy: audit }
+      - if: ${{ !cancelled() }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - id: cat  # the category the release report expects for this analysis
+        if: ${{ !cancelled() }}
+        run: echo "category=$(ci/security/release-report.py --field "$(ci/security/detect.sh ecosystem)" codeql-category "actions")" >> "$GITHUB_OUTPUT"
+      - if: ${{ !cancelled() }}
+        uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with: { languages: actions, build-mode: none, queries: security-extended }
+      - if: ${{ !cancelled() }}
+        uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with: { category: "${{ steps.cat.outputs.category }}" }
+  codeql-go:
+    name: codeql (go)
+    needs: [detect]
+    if: ${{ !cancelled() && (needs.detect.result != 'success' || needs.detect.outputs.go == 'true') }}
+    runs-on: ubuntu-latest
+    permissions: { contents: read, security-events: write }
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with: { egress-policy: audit }
+      - if: ${{ !cancelled() }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - if: ${{ !cancelled() }}
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with: { go-version-file: go.mod, cache: false }
+      - id: cat  # the category the release report expects for this analysis
+        if: ${{ !cancelled() }}
+        run: echo "category=$(ci/security/release-report.py --field "$(ci/security/detect.sh ecosystem)" codeql-category "go")" >> "$GITHUB_OUTPUT"
+      - if: ${{ !cancelled() }}
+        uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with: { languages: go, build-mode: autobuild, queries: security-extended }
+      - if: ${{ !cancelled() }}
+        uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with: { category: "${{ steps.cat.outputs.category }}" }
+  image:
+    needs: [detect, targets]
+    if: ${{ !cancelled() && (inputs.mode == 'release' || needs.detect.result != 'success' || needs.detect.outputs.docker == 'true') }}
+    runs-on: ${{ matrix.runner }}
+    permissions: { contents: read }
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.targets.outputs.include) }}
+    env: { ARCH: "${{ matrix.arch }}", SBOM_REQUIRE_TYPE: "${{ needs.targets.outputs.pkg-type }}" }
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with: { egress-policy: audit }
+      - if: ${{ !cancelled() }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - if: ${{ !cancelled() && (inputs.mode == 'release') }}
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with: { name: "digests-${{ matrix.arch }}", path: in/digests }
+      - name: Image input
+        id: input
+        if: ${{ !cancelled() }}
+        env: { MODE: "${{ inputs.mode }}" }
+        run: |
+          # release: the pushed digest; without one (the smoke test or the push failed), the smoke-tested
+          # image the build job kept (artifact smoke-image-<arch>). nightly: a fresh build of main.
+          d="$(ls in/digests 2>/dev/null | head -n1)"
+          if [ "$MODE" = release ] && [ -n "$d" ]; then echo "ref=registry:ghcr.io/pulsusiq/costql-agent@sha256:$d"
+          elif [ "$MODE" = release ]; then echo "fallback=true"; echo "ref=docker-archive:in/smoke/image.tar"
+          else echo "build=true"; echo "ref=docker-archive:$RUNNER_TEMP/image.tar"; fi >> "$GITHUB_OUTPUT"
+      - if: ${{ !cancelled() && steps.input.outputs.fallback == 'true' }}
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with: { name: "smoke-image-${{ matrix.arch }}", path: in/smoke }
+      - if: ${{ !cancelled() && steps.input.outputs.build == 'true' }}
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build the image
+        if: ${{ !cancelled() && steps.input.outputs.build == 'true' }}
+        run: docker buildx build --platform "linux/$ARCH" --output "type=docker,dest=$RUNNER_TEMP/image.tar" .
+      - if: ${{ !cancelled() }}
+        run: ci/security/install-tools.sh syft grype
+      - if: ${{ !cancelled() }}
+        env: { REF: "${{ steps.input.outputs.ref }}" }
+        run: ci/security/sbom-scan.sh "image-linux-$ARCH" "$REF" --platform "linux/$ARCH"
+      - name: No pushed digest
+        if: ${{ !cancelled() && steps.input.outputs.fallback == 'true' }}
+        run: echo "::error::no pushed digest for linux/$ARCH; the smoke-tested image was scanned instead" && exit 1
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with: { name: "security-image-${{ matrix.arch }}", path: out/, if-no-files-found: warn }
+  binary:
+    needs: targets
+    if: inputs.mode == 'release'
+    runs-on: ubuntu-latest
+    permissions: { contents: read }
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.targets.outputs.include) }}
+    env: { ARCH: "${{ matrix.arch }}", PKG_TYPE: "${{ needs.targets.outputs.pkg-type }}" }
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with: { egress-policy: audit }
+      - if: ${{ !cancelled() }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - if: ${{ !cancelled() }}
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with: { name: "packages-${{ matrix.arch }}", path: in/ }
+      - if: ${{ !cancelled() }}
+        run: ci/security/install-tools.sh syft grype
+      - if: ${{ !cancelled() }}
+        run: |
+          a="$(ls in/costql-agent-*-linux-"$ARCH".tar.gz 2>/dev/null | head -n1)"
+          ci/security/scan-binary.sh "${a:-missing archive}" "costql-agent-linux-$ARCH" "binary-linux-$ARCH" "$PKG_TYPE"
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with: { name: "security-binary-${{ matrix.arch }}", path: out/, if-no-files-found: warn }

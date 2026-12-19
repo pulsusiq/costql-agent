@@ -32,3 +32,9 @@ go.work.sum
 # Editor/IDE
 # .idea/
 # .vscode/
+
+# security scan results (ci/security/scan-source.sh)
+/out/
+/dist/
+/in/
+__pycache__/

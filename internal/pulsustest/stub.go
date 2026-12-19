@@ -9,7 +9,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"math/big"
@@ -24,6 +23,7 @@ import (
 	"time"
 
 	"github.com/gowebpki/jcs"
+	"github.com/pulsusiq/costql-agent/internal/closing"
 )
 
 // Failure is one failing row, column and check.
@@ -966,11 +966,7 @@ func Do(ctx context.Context, base, tenant, method, path string, body []byte, hdr
 	if err != nil {
 		return 0, nil, err
 	}
-	defer func() {
-		if cerr := r.Body.Close(); cerr != nil {
-			err = errors.Join(err, cerr)
-		}
-	}()
+	defer func() { closing.Into(&err, r.Body) }() // the shared rule; in a closure, so bodyclose sees the body closed
 	b, err := io.ReadAll(r.Body)
 	return r.StatusCode, b, err
 }

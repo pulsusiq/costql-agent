@@ -1,2 +1,5 @@
-# No audit is relaxed in this repository.
-rules: {}
+# One audit off: GitHub documents ./.github/workflows/<file> for a reusable workflow in
+# the same repository, and self-repository asks for another spelling of the same thing.
+rules:
+  self-repository:
+    disable: true
