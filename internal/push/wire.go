@@ -10,6 +10,7 @@ import (
 	"os"
 	"strconv"
 
+	"github.com/pulsusiq/costql-agent/internal/closing"
 	"github.com/pulsusiq/costql-agent/internal/parquet"
 )
 
@@ -218,12 +219,12 @@ func writeHeld(d *json.Decoder, fs parquet.FS, path string) error {
 // walk calls send for each part 1…count the held file does not name; the file
 // is ascending, and no file holds none. A file it cannot read is a local error,
 // before any part it might name is sent.
-func walk(fs parquet.FS, path string, count uint64, send func(n uint64) error) error {
+func walk(fs parquet.FS, path string, count uint64, send func(n uint64) error) (err error) {
 	r := io.Reader(eofReader{})
 	f, err := fs.Open(path)
 	switch {
 	case err == nil:
-		defer f.Close()
+		defer func() { err = closing.With(err, localCloser{f}) }()
 		r = f
 	case !errors.Is(err, os.ErrNotExist):
 		return local(err)
@@ -262,6 +263,11 @@ func walk(fs parquet.FS, path string, count uint64, send func(n uint64) error) e
 	}
 	return nil
 }
+
+// localCloser makes a close error local: the file is the agent's own.
+type localCloser struct{ c io.Closer }
+
+func (l localCloser) Close() error { return local(l.c.Close()) }
 
 type eofReader struct{}
 

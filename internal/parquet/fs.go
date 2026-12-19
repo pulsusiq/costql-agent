@@ -3,6 +3,7 @@ package parquet
 import (
 	"io"
 	"os"
+	"path/filepath"
 )
 
 // File is an open spool file.
@@ -32,8 +33,8 @@ type osFS struct{}
 
 func (osFS) MkdirAll(p string, m os.FileMode) error { return os.MkdirAll(p, m) }
 func (osFS) MkdirTemp(d, p string) (string, error)  { return os.MkdirTemp(d, p) }
-func (osFS) Create(n string) (File, error)          { return os.Create(n) }
-func (osFS) Open(n string) (File, error)            { return os.Open(n) }
+func (osFS) Create(n string) (File, error)          { return os.Create(filepath.Clean(n)) }
+func (osFS) Open(n string) (File, error)            { return os.Open(filepath.Clean(n)) }
 func (osFS) Rename(o, n string) error               { return os.Rename(o, n) }
 func (osFS) Remove(n string) error                  { return os.Remove(n) }
 func (osFS) RemoveAll(p string) error               { return os.RemoveAll(p) }

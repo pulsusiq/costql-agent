@@ -20,6 +20,7 @@ import (
 	"github.com/pulsusiq/costql-agent/internal/focusfile"
 	"github.com/pulsusiq/costql-agent/internal/parquet"
 	"github.com/pulsusiq/costql-agent/internal/pulsustest"
+	"github.com/pulsusiq/costql-agent/internal/testfs"
 )
 
 // childModes are what a re-executed test binary can be; signal_test.go and memory_test.go add theirs.
@@ -154,7 +155,10 @@ func TestExitCodes(t *testing.T) {
 
 // cells lists every cell of a CSV file of 4 characters or more.
 func cells(t *testing.T, path string) []string {
-	b, _ := os.ReadFile(path)
+	b, err := os.ReadFile(filepath.Clean(path))
+	if err != nil {
+		t.Fatal(err)
+	}
 	recs, err := csv.NewReader(bytes.NewReader(b)).ReadAll()
 	if err != nil {
 		t.Fatal(err)
@@ -219,16 +223,12 @@ func wantLocalError(t *testing.T, r result) {
 // TestFlags pins Table A's rows before the first request: flags, the configuration, the password file, the manifest and the input file.
 func TestFlags(t *testing.T) {
 	f := newFixture(t)
-	file := func(name, body string) string {
-		p := filepath.Join(f.dir, name)
-		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+	file := func(name, body string) string { return testfs.Write(t, f.dir, name, []byte(body)) }
+	dir := func(name string) string {
+		p := filepath.Join(f.dir, filepath.Base(name))
+		if err := os.MkdirAll(p, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		return p
-	}
-	dir := func(name string) string {
-		p := filepath.Join(f.dir, name)
-		os.MkdirAll(p, 0o700)
 		return p
 	}
 	b, _ := os.ReadFile(push5)

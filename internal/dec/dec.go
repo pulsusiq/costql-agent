@@ -3,6 +3,7 @@
 package dec
 
 import (
+	"encoding/binary"
 	"errors"
 	"math/bits"
 )
@@ -28,7 +29,7 @@ type D struct{ hi, lo uint64 }
 // max is 10^38 - 1, the largest magnitude.
 var max = D{hi: 0x4b3b4ca85a86c47a, lo: 0x098a223fffffffff}
 
-func (d D) neg() bool { return int64(d.hi) < 0 }
+func (d D) neg() bool { return d.hi>>63 == 1 } // the two's complement sign bit
 
 func (d D) negate() D {
 	lo, borrow := bits.Sub64(0, d.lo, 0)
@@ -159,7 +160,7 @@ func (d D) AppendText(b []byte) []byte {
 		m.lo, r = bits.Div64(hr, m.lo, 10)
 		m.hi = hq
 		i--
-		buf[i] = byte('0' + r)
+		buf[i] = "0123456789"[r] // r < 10: the remainder of a division by 10
 	}
 	if d.neg() {
 		b = append(b, '-')
@@ -183,9 +184,7 @@ func (d D) Add(e D) (D, error) {
 // Bytes is the 16-byte big-endian two's complement of the count: Parquet's DECIMAL(38,12).
 func (d D) Bytes() [16]byte {
 	var b [16]byte
-	for k := 0; k < 8; k++ {
-		b[7-k] = byte(d.hi >> (8 * k))
-		b[15-k] = byte(d.lo >> (8 * k))
-	}
+	binary.BigEndian.PutUint64(b[:8], d.hi)
+	binary.BigEndian.PutUint64(b[8:], d.lo)
 	return b
 }

@@ -8,10 +8,12 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
 
+	"github.com/pulsusiq/costql-agent/internal/closing"
 	"github.com/pulsusiq/costql-agent/internal/dec"
 	"github.com/pulsusiq/costql-agent/internal/focus"
 )
@@ -38,14 +40,13 @@ func Open(path string) (Reader, error) {
 	if !strings.HasSuffix(path, ".csv") {
 		return nil, fmt.Errorf("%s: only .csv files are read", path)
 	}
-	f, err := os.Open(path)
+	f, err := os.Open(filepath.Clean(path))
 	if err != nil {
 		return nil, err
 	}
 	r, err := NewCSV(f)
 	if err != nil {
-		f.Close()
-		return nil, err
+		return nil, closing.With(err, f)
 	}
 	return r, nil
 }
@@ -68,7 +69,9 @@ const bom = "\xef\xbb\xbf"
 func newCSV(f io.ReadCloser) (*csvReader, error) {
 	br := bufio.NewReader(f)
 	if b, err := br.Peek(len(bom)); err == nil && string(b) == bom {
-		br.Discard(len(bom))
+		if _, err := br.Discard(len(bom)); err != nil {
+			return nil, &focus.CellError{Err: err}
+		}
 	}
 	r := csv.NewReader(br)
 	r.ReuseRecord = true

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"math/big"
 	"os"
+	"path/filepath"
 
 	"github.com/gowebpki/jcs"
 )
@@ -24,7 +25,7 @@ type Manifest struct {
 
 // Load reads a manifest file; the agent reads only its mapping_version.
 func Load(path string) (Manifest, error) {
-	b, err := os.ReadFile(path)
+	b, err := os.ReadFile(filepath.Clean(path))
 	if err != nil {
 		return Manifest{}, err
 	}

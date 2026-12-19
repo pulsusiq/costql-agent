@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/pulsusiq/costql-agent/internal/closing"
 	"github.com/pulsusiq/costql-agent/internal/focus"
 	"github.com/pulsusiq/costql-agent/internal/manifest"
 	"github.com/pulsusiq/costql-agent/internal/obs"
@@ -33,9 +34,6 @@ const (
 	PollEvery             = 10 * time.Second
 	Tries                 = 5
 )
-
-// maxBody is how much of an answer other than an import is read.
-const maxBody = 64 << 10
 
 // Clock is the time a push waits on.
 type Clock interface {
@@ -284,7 +282,7 @@ func (c *Client) try(ctx context.Context, r request, lost bool) (a answer, acted
 	req, err := http.NewRequestWithContext(rctx, r.method, c.dest.URL(r.path), rb)
 	if err != nil {
 		if body != nil {
-			body.Close()
+			err = closing.With(err, body)
 		}
 		return answer{}, false, false, local(err)
 	}
@@ -304,16 +302,16 @@ func (c *Client) try(ctx context.Context, r request, lost bool) (a answer, acted
 	resp, err := c.http.Do(req)
 	if body != nil && body.failed() != nil {
 		if resp != nil {
-			resp.Body.Close()
+			c.closeAnswer(resp.Body)
 		}
 		return answer{}, false, false, local(body.failed()) // the request's own file failed, not the network
 	}
 	if err != nil {
 		return answer{}, false, false, nil
 	}
-	defer resp.Body.Close() // a body other than an import's is never read
+	defer c.closeAnswer(resp.Body) // a body other than an import's is never read
 	a.status = resp.StatusCode
-	if !slices.Contains(r.acted, a.status) && !(lost && slices.Contains(r.actedAfter, a.status)) {
+	if !slices.Contains(r.acted, a.status) && (!lost || !slices.Contains(r.actedAfter, a.status)) {
 		return a, false, true, nil
 	}
 	if !r.decode {
@@ -329,6 +327,14 @@ func (c *Client) try(ctx context.Context, r request, lost bool) (a answer, acted
 		return a, false, false, nil
 	}
 	return a, true, true, nil
+}
+
+// closeAnswer closes an answer's body. The answer has been acted on by then, so a
+// failed close changes no outcome; it is logged.
+func (c *Client) closeAnswer(body io.Closer) {
+	if err := body.Close(); err != nil {
+		c.log.Warn("answer body close", "error", err.Error())
+	}
 }
 
 // decode reads an import answer as a stream: parts_held into the held file when asked, each failure logged as it is read.
@@ -490,14 +496,18 @@ func (p *pushRun) receive(ctx context.Context, im importView) (Outcome, bool) {
 		d.Parts = sp
 	}
 	var conflict bool
-	err := walk(d.Parts.FS, p.held, uint64(d.Parts.Count), func(n uint64) error {
-		part, err := d.Parts.Part(int(n))
+	err := walk(d.Parts.FS, p.held, d.Parts.Total(), func(n uint64) error {
+		i, err := d.Parts.Index(n)
+		if err != nil {
+			return local(err)
+		}
+		part, err := d.Parts.Part(i)
 		if err != nil {
 			return local(err)
 		}
 		a, err := c.do(ctx, request{method: http.MethodPut, path: "/api/v1/cost/imports/" + segment(p.importID) + "/parts/" + strconv.FormatUint(n, 10),
 			body: func() (io.ReadCloser, int64, error) {
-				f, err := d.Parts.Open(int(n))
+				f, err := d.Parts.Open(i)
 				return f, part.Size, err
 			},
 			header: [][2]string{{"Content-Type", "application/vnd.apache.parquet"}, {"X-Pulsus-Part-SHA256", part.SHA256}},

@@ -48,7 +48,7 @@ func (createdBy) ConfigureWriter(c *pq.WriterConfig) { c.CreatedBy = "costql-age
 
 // Writer writes one part.
 type Writer struct {
-	w     *pq.Writer
+	w     *pq.GenericWriter[any]
 	cols  []focus.Column
 	row   pq.Row
 	b16   [][16]byte
@@ -59,7 +59,7 @@ type Writer struct {
 // NewWriter starts a part over cols, which are in byte order of name.
 func NewWriter(out io.Writer, cols []focus.Column) *Writer {
 	return &Writer{
-		w:    pq.NewWriter(out, Schema(cols), pq.Compression(&snappy.Codec{}), pq.PageBufferSize(PageBytes), createdBy{}),
+		w:    pq.NewGenericWriter[any](out, Schema(cols), pq.Compression(&snappy.Codec{}), pq.PageBufferSize(PageBytes), createdBy{}),
 		cols: cols,
 		b16:  make([][16]byte, len(cols)),
 	}

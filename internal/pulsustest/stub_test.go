@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/parquet-go/parquet-go"
 
+	"github.com/pulsusiq/costql-agent/internal/closing/closetest"
 	"github.com/pulsusiq/costql-agent/internal/focus"
 	"github.com/pulsusiq/costql-agent/internal/focusfile"
 	agentparquet "github.com/pulsusiq/costql-agent/internal/parquet"
@@ -71,7 +73,7 @@ func newStub(t *testing.T, sources ...string) *stub {
 
 func (s *stub) req(tn, method, path, body string, hdr ...string) (int, string) {
 	s.t.Helper()
-	st, b, err := Do(s.url, tn, method, path, []byte(body), hdr...)
+	st, b, err := Do(s.t.Context(), s.url, tn, method, path, []byte(body), hdr...)
 	if err != nil {
 		s.t.Fatal(err)
 	}
@@ -89,7 +91,9 @@ func (s *stub) want(what string, gotStatus int, gotBody string, status int, fiel
 		s.t.Errorf("%s: status %d, want %d (%s)", what, gotStatus, status, gotBody)
 	}
 	m := map[string]json.RawMessage{}
-	json.Unmarshal([]byte(gotBody), &m)
+	if err := json.Unmarshal([]byte(gotBody), &m); err != nil && len(fields) > 0 {
+		s.t.Errorf("%s: not a JSON object: %v (%s)", what, err, gotBody)
+	}
 	for i := 0; i+1 < len(fields); i += 2 {
 		if got := string(m[fields[i]]); got != fields[i+1] {
 			s.t.Errorf("%s: %s = %s, want %s (%s)", what, fields[i], got, fields[i+1], gotBody)
@@ -109,13 +113,15 @@ func parts(t *testing.T, fx fixture, r uint64) [][]byte {
 	path := fx.csv
 	if strings.Contains(path, "\n") {
 		path = filepath.Join(t.TempDir(), "f.csv")
-		os.WriteFile(path, []byte(fx.csv), 0o600)
+		if err := os.WriteFile(path, []byte(fx.csv), 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
 	rd, err := focusfile.Open(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer rd.Close()
+	defer closetest.Close(t, rd)
 	sp, err := agentparquet.Spool(context.Background(), agentparquet.OS, t.TempDir(), rd.Columns(), r, rd.Next, focus.NewSummary(rd.Columns()))
 	if err != nil {
 		t.Fatal(err)
@@ -150,7 +156,9 @@ func (s *stub) send(src, body string, ps [][]byte, commit bool) (int, string) {
 	var im struct {
 		ID string `json:"import_id"`
 	}
-	json.Unmarshal([]byte(b), &im)
+	if err := json.Unmarshal([]byte(b), &im); err != nil && (st == 201 || st == 200) {
+		s.t.Fatalf("create %d: %v (%s)", st, err, b)
+	}
 	if st != 201 && st != 200 {
 		return st, im.ID
 	}
@@ -168,10 +176,23 @@ func (s *stub) send(src, body string, ps [][]byte, commit bool) (int, string) {
 }
 
 func (s *stub) state(id string) string {
+	s.t.Helper()
 	_, b := s.do("GET", importPath(id), "")
 	var im struct{ State string }
-	json.Unmarshal([]byte(b), &im)
+	if err := json.Unmarshal([]byte(b), &im); err != nil {
+		s.t.Fatalf("import %s: %v (%s)", id, err, b)
+	}
 	return im.State
+}
+
+// importID is an answer's import_id.
+func importID(t *testing.T, m map[string]json.RawMessage) string {
+	t.Helper()
+	var id string
+	if err := json.Unmarshal(m["import_id"], &id); err != nil {
+		t.Fatalf("import_id %s: %v", m["import_id"], err)
+	}
+	return id
 }
 
 func (s *stub) active(src, dataset string) ActiveInfo {
@@ -213,8 +234,7 @@ func TestDL14(t *testing.T) {
 	}
 	st, b := s.do("POST", createsPath("gcp-main"), create("d14", "CostAndUsage", "[1,1794758400000000,4200]", 1, fx5, 1, ""))
 	m := s.want("version 1, a new ID", st, b, 409, "state", `"quarantined"`, "reason", `"stale_sequence"`, "active_sequence", "[2,1794736800000000,4000]")
-	var id string
-	json.Unmarshal(m["import_id"], &id)
+	id := importID(t, m)
 	if im, ok := s.st.Import(id); !ok || im.State != "quarantined" {
 		t.Errorf("not recorded: %+v", im)
 	}
@@ -377,8 +397,7 @@ func TestDL19(t *testing.T) {
 	s.send("gcp-main", create("r3", "CostAndUsage", "[3]", 1, fxGBP90, 1, ""), parts(t, fxGBP90, 1000000), true)
 	st, b := s.do("POST", createsPath("gcp-main"), create("r2", "CostAndUsage", "[2]", 1, fxGBP100, 1, ""))
 	m := s.want("revision 2", st, b, 409, "state", `"quarantined"`, "reason", `"stale_sequence"`, "active_sequence", "[3]")
-	var id string
-	json.Unmarshal(m["import_id"], &id)
+	id := importID(t, m)
 	st, b = s.do("GET", importPath(id), "")
 	s.want("its GET", st, b, 200, "state", `"quarantined"`, "active_sequence", "[3]")
 	if a := s.active("gcp-main", "CostAndUsage"); a.ControlTotals["GBP"].Billed != "90.000000000000" {
@@ -394,8 +413,11 @@ func TestDL20(t *testing.T) {
 	auth := []string{"Authorization", "Basic YWdlbnQ6cHc="}
 	s.req("A", "PUT", "/api/v1/cost/sources/gcp-main/manifests/1", m1, auth...)
 	body := create("d20", "CostAndUsage", "[1,1794758400000000,4200]", 1, fx5, 1, "")
-	req := func(method, body string, hdr ...string) *http.Response {
-		r, _ := http.NewRequest(method, s.url+createsPath("gcp-main"), strings.NewReader(body))
+	req := func(method, body string, hdr ...string) (int, http.Header, string) {
+		r, err := http.NewRequestWithContext(t.Context(), method, s.url+createsPath("gcp-main"), strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
 		for i := 0; i+1 < len(hdr); i += 2 {
 			r.Header.Add(hdr[i], hdr[i+1])
 		}
@@ -403,25 +425,23 @@ func TestDL20(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return resp
+		b, err := io.ReadAll(resp.Body)
+		if cerr := resp.Body.Close(); cerr != nil {
+			t.Error(cerr)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp.StatusCode, resp.Header, string(b)
 	}
-	read := func(r *http.Response) string {
-		var b bytes.Buffer
-		b.ReadFrom(r.Body)
-		r.Body.Close()
-		return b.String()
+	if st, h, b := req("POST", body, "X-Scope-OrgID", "A"); st != 401 || b != "unauthorized" || h.Get("WWW-Authenticate") != "Basic" {
+		t.Errorf("without credentials: %d %q %v", st, b, h)
 	}
-	r := req("POST", body, "X-Scope-OrgID", "A")
-	if b := read(r); r.StatusCode != 401 || b != "unauthorized" || r.Header.Get("WWW-Authenticate") != "Basic" {
-		t.Errorf("without credentials: %d %q %v", r.StatusCode, b, r.Header)
+	if st, _, b := req("POST", body, "X-Scope-OrgID", "A", "X-Scope-OrgID", "A", auth[0], auth[1]); st != 400 || b != `{"error":"invalid X-Scope-OrgID","errorType":"bad_data","status":"error"}` {
+		t.Errorf("X-Scope-OrgID twice: %d %s", st, b)
 	}
-	r = req("POST", body, "X-Scope-OrgID", "A", "X-Scope-OrgID", "A", auth[0], auth[1])
-	if b := read(r); r.StatusCode != 400 || b != `{"error":"invalid X-Scope-OrgID","errorType":"bad_data","status":"error"}` {
-		t.Errorf("X-Scope-OrgID twice: %d %s", r.StatusCode, b)
-	}
-	r = req("GET", "")
-	if b := read(r); r.StatusCode != 405 || b != "" || r.Header.Get("Allow") != "POST" {
-		t.Errorf("GET on the create path: %d %q %v", r.StatusCode, b, r.Header)
+	if st, h, b := req("GET", ""); st != 405 || b != "" || h.Get("Allow") != "POST" {
+		t.Errorf("GET on the create path: %d %q %v", st, b, h)
 	}
 	st, b := s.req("A", "POST", createsPath("gcp-main"), body, auth...)
 	if st != 201 {
@@ -535,8 +555,7 @@ func TestRules(t *testing.T) {
 		s := setup(t)
 		st, b := createAns(s, "[1,5,8]", 1, fx5, "")
 		m := s.want("lower", st, b, 409, "reason", `"stale_sequence"`, "active_sequence", "[1,5,9]")
-		var id string
-		json.Unmarshal(m["import_id"], &id)
+		id := importID(t, m)
 		if im, ok := s.st.Import(id); !ok || im.State != "quarantined" {
 			t.Errorf("not recorded")
 		}
@@ -579,8 +598,7 @@ func TestRules(t *testing.T) {
 			}
 			st, b := createAns(s, c.seq, 1, fx5, `,"source_failure":"V1"`)
 			m := s.want("failure record", st, b, 409, "reason", `"stale_sequence"`)
-			var id string
-			json.Unmarshal(m["import_id"], &id)
+			id := importID(t, m)
 			if _, ok := s.st.Import(id); !ok {
 				t.Error("not recorded")
 			}

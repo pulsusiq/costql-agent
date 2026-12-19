@@ -28,7 +28,9 @@ func TestLoad(t *testing.T) {
 		t.Errorf("defaults %+v", c)
 	}
 	pw := filepath.Join(t.TempDir(), "pw")
-	os.WriteFile(pw, []byte("pw\n"), 0o600)
+	if err := os.WriteFile(pw, []byte("pw\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	c, err = load(t, `pulsusdb:
   url: https://q.example
   tenant: other
@@ -75,23 +77,23 @@ sources:
 	if err := c.CheckRun(); err == nil || !strings.Contains(err.Error(), "listen") {
 		t.Errorf("run without listen: %v", err)
 	}
-	for name, body := range map[string]string{
-		"no url":                      "pulsusdb: {tenant: t}\n",
-		"no tenant":                   "pulsusdb: {url: https://u}\n",
-		"a source without id":         "pulsusdb: {url: https://u, tenant: t}\nsources: [{provider: gcp}]\n",
-		"a source without provider":   "pulsusdb: {url: https://u, tenant: t}\nsources: [{id: s}]\n",
-		"max_rows_per_part 0":         "pulsusdb: {url: https://u, tenant: t}\nmax_rows_per_part: 0\n",
-		"an unknown key":              "pulsusdb: {url: https://u, tenant: t}\nspool: x\n",
-		"an unknown nested key":       "pulsusdb: {url: https://u, tenant: t, token: x}\n",
-		"a url of only a port":        "pulsusdb: {url: \"http://:9000\", tenant: t}\n",
-		"a url with user information": "pulsusdb: {url: \"http://a:b@p.example\", tenant: t}\n",
-		"a malformed url":             "pulsusdb: {url: \"http://[::1\", tenant: t}\n",
-		"a url without a scheme":      "pulsusdb: {url: \"pulsus.example:9000\", tenant: t}\n",
-		"a url of another scheme":     "pulsusdb: {url: \"ftp://pulsus.example\", tenant: t}\n",
-		"a missing password file":     "pulsusdb: {url: https://u, tenant: t, password_file: /nonexistent/pw}\n",
+	for _, c := range []struct{ name, body string }{
+		{"no url", "pulsusdb: {tenant: t}\n"},
+		{"no tenant", "pulsusdb: {url: https://u}\n"},
+		{"a source without id", "pulsusdb: {url: https://u, tenant: t}\nsources: [{provider: gcp}]\n"},
+		{"a source without provider", "pulsusdb: {url: https://u, tenant: t}\nsources: [{id: s}]\n"},
+		{"max_rows_per_part 0", "pulsusdb: {url: https://u, tenant: t}\nmax_rows_per_part: 0\n"},
+		{"an unknown key", "pulsusdb: {url: https://u, tenant: t}\nspool: x\n"},
+		{"an unknown nested key", "pulsusdb: {url: https://u, tenant: t, token: x}\n"},
+		{"a url of only a port", "pulsusdb: {url: \"http://:9000\", tenant: t}\n"},
+		{"a url with user information", "pulsusdb: {url: \"http://a:b@p.example\", tenant: t}\n"},
+		{"a malformed url", "pulsusdb: {url: \"http://[::1\", tenant: t}\n"},
+		{"a url without a scheme", "pulsusdb: {url: \"pulsus.example:9000\", tenant: t}\n"},
+		{"a url of another scheme", "pulsusdb: {url: \"ftp://pulsus.example\", tenant: t}\n"},
+		{"a missing password file", "pulsusdb: {url: https://u, tenant: t, password_file: /nonexistent/pw}\n"},
 	} {
-		if _, err := load(t, body); err == nil {
-			t.Errorf("%s accepted", name)
+		if _, err := load(t, c.body); err == nil {
+			t.Errorf("%s accepted", c.name)
 		}
 	}
 }

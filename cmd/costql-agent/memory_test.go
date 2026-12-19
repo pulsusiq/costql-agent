@@ -17,11 +17,12 @@ import (
 	"github.com/pulsusiq/costql-agent/internal/parquet"
 	"github.com/pulsusiq/costql-agent/internal/pulsustest"
 	"github.com/pulsusiq/costql-agent/internal/push"
+	"github.com/pulsusiq/costql-agent/internal/testfs"
 )
 
 // writeRows writes n rows of every FOCUS 1.5 Cost and Usage column, each populated: a full-width export.
 func writeRows(t *testing.T, path string, n int) {
-	f, err := os.Create(path)
+	f, err := os.Create(filepath.Clean(path))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -31,31 +32,40 @@ func writeRows(t *testing.T, path string, n int) {
 	for i, c := range cols {
 		names[i] = c.Name
 	}
-	fmt.Fprintln(w, strings.Join(names, ","))
+	write := func(line []byte) {
+		if _, err := w.Write(line); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(append([]byte(strings.Join(names, ",")), '\n'))
+	var line []byte
 	for i := 0; i < n; i++ {
+		line = line[:0]
 		for j, c := range cols {
 			if j > 0 {
-				w.WriteByte(',')
+				line = append(line, ',')
 			}
 			switch {
 			case c.Kind == focus.Decimal:
-				fmt.Fprintf(w, "%d.%06d", i%1000, (i*7+j)%1000000)
+				line = fmt.Appendf(line, "%d.%06d", i%1000, (i*7+j)%1000000)
 			case c.Kind == focus.DateTime:
-				fmt.Fprintf(w, "2026-11-15T%02d:00:00Z", i%24)
+				line = fmt.Appendf(line, "2026-11-15T%02d:00:00Z", i%24)
 			case c.Kind == focus.JSON:
-				fmt.Fprintf(w, `"{""k"":""v-%d""}"`, (i+j)%50)
+				line = fmt.Appendf(line, `"{""k"":""v-%d""}"`, (i+j)%50)
 			case strings.HasSuffix(c.Name, "Currency"):
-				w.WriteString("USD")
+				line = append(line, "USD"...)
 			default:
-				fmt.Fprintf(w, "%s-%d", c.Name[:4], (i+j)%300)
+				line = fmt.Appendf(line, "%s-%d", c.Name[:4], (i+j)%300)
 			}
 		}
-		w.WriteByte('\n')
+		write(append(line, '\n'))
 	}
 	if err := w.Flush(); err != nil {
 		t.Fatal(err)
 	}
-	f.Close()
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // heldAnswer generates an import answer as it is read: receiving, and parts_held the numbers next gives.
@@ -95,14 +105,24 @@ func heapAllocs() uint64 {
 }
 
 func init() {
-	walk := func(count uint64, next func() (uint64, bool), stopAt int) int {
-		dir, _ := os.MkdirTemp(os.Getenv("COSTQL_AGENT_WALKDIR"), "walk-")
-		defer os.RemoveAll(dir)
+	walk := func(count uint64, next func() (uint64, bool), stopAt int) (code int) {
+		base := os.Getenv("COSTQL_AGENT_WALKDIR")
+		dir, err := os.MkdirTemp(base, "walk-")
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		defer func() {
+			if err := testfs.RemoveAll(base, filepath.Base(dir)); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				code = 1
+			}
+		}()
 		ans := bufio.NewReader(&heldAnswer{next: next, buf: []byte(`{"import_id":"imp-1","state":"receiving","rows_per_part":25000,"parts_held":[`)})
 		before := heapAllocs()
 		var sent []uint64
 		errStop := fmt.Errorf("stop")
-		err := push.WalkHeld(ans, parquet.OS, dir, count, func(n uint64) error {
+		err = push.WalkHeld(ans, parquet.OS, dir, count, func(n uint64) error {
 			sent = append(sent, n)
 			if stopAt > 0 && len(sent) == stopAt {
 				return errStop
@@ -114,7 +134,10 @@ func init() {
 			fmt.Fprintln(os.Stderr, err)
 			return 1
 		}
-		os.WriteFile(os.Getenv("COSTQL_AGENT_VMHWM"), []byte(fmt.Sprintf("%s %d %v", vmHWM(), allocs, sent)), 0o600)
+		if err := testfs.WriteFile(os.Getenv("COSTQL_AGENT_VMHWM"), []byte(fmt.Sprintf("%s %d %v", vmHWM(), allocs, sent))); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
 		return 0
 	}
 	childModes["walk-dense"] = func() int {
@@ -134,7 +157,7 @@ func init() {
 }
 
 func readHWM(t *testing.T, p string) (int, []string) {
-	b, err := os.ReadFile(p)
+	b, err := os.ReadFile(filepath.Clean(p))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -159,7 +182,7 @@ func TestPushMemoryFlat(t *testing.T) {
 		hwm := filepath.Join(f.dir, "hwm")
 		args := f.args("--sequence", seq, csv)
 		cmd, out := agent(t, args, "COSTQL_AGENT_VMHWM="+hwm)
-		cmd.Wait()
+		waitExited(t, cmd)
 		kib, _ := readHWM(t, hwm)
 		line := strings.TrimSpace(out.String())
 		t.Logf("%d rows, %s: VmHWM %d KiB, %.80s", rows, filepath.Base(f.cfg), kib, line)
@@ -196,7 +219,6 @@ func TestPushMemoryFlat(t *testing.T) {
 		fails[i] = pulsustest.Failure{RowOrdinal: uint64(i + 1), Column: "BilledCost", Check: "non_null"}
 	}
 	failed, out := run(50000, pulsustest.Knobs{Failures: fails}, "1,5,50000")
-	fails = nil
 	if !strings.HasPrefix(out, `{"outcome":"failed"`) || !strings.Contains(out, `"failures_total":2000000`) {
 		t.Errorf("failures: %.300s", out)
 	}
@@ -205,7 +227,7 @@ func TestPushMemoryFlat(t *testing.T) {
 	}
 	for _, mode := range []string{"walk-dense", "walk-sparse"} {
 		hwm := filepath.Join(f.dir, mode)
-		cmd, _ := childCmd(mode, "COSTQL_AGENT_VMHWM="+hwm, "COSTQL_AGENT_WALKDIR="+f.dir)
+		cmd, _ := childCmd(t.Context(), mode, "COSTQL_AGENT_VMHWM="+hwm, "COSTQL_AGENT_WALKDIR="+f.dir)
 		if err := cmd.Run(); err != nil {
 			t.Fatalf("%s: %v", mode, err)
 		}
