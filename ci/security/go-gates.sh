@@ -4,13 +4,19 @@
 #   lint      golangci-lint with .golangci.yml (gosec, staticcheck, govet and the standard set)
 #   vuln      govulncheck; fails on a called vulnerability not in security/accepted.toml
 #   licences  go-licenses: every dependency under an allowed licence
+#   inventory go-licenses report (CSV) and save (the texts) into out/; the module itself is left out of
+#             save, which refuses to copy its AGPL-3.0 text. Both run even if one fails.
 set -euo pipefail
 gate="$1" arch="$2"; repo="${REPO:-$(cd "$(dirname "$0")/../.." && pwd)}"
 export CGO_ENABLED=0 GOOS=linux GOARCH="$arch"
 case "$gate" in
   lint) golangci-lint run --config "$repo/.golangci.yml" ./... ;;
-  vuln) out="$(mktemp)"; govulncheck -format json ./... > "$out"
+  vuln) mkdir -p out; out="out/govulncheck-linux-$arch.json"; govulncheck -format json ./... > "$out"
         python3 "$repo/ci/security/accepted.py" govulncheck "$repo/security/accepted.toml" "$out" ;;
   licences) go-licenses check ./... --allowed_licenses=AGPL-3.0,Apache-2.0,MIT,BSD-2-Clause,BSD-3-Clause,ISC,Zlib,0BSD,CC0-1.0,Unlicense,BSL-1.0,MPL-2.0 ;;
+  inventory) mkdir -p out; rc=0
+        go-licenses report ./... > "out/go-licences-linux-$arch.csv" || rc=1
+        go-licenses save ./... --save_path "out/go-licence-texts-linux-$arch" --ignore "$(go list -m)" || rc=1
+        exit $rc ;;
   *) echo "go-gates.sh: unknown gate $gate" >&2; exit 2 ;;
 esac
