@@ -33,7 +33,7 @@ jobs:
         with: { go-version-file: go.mod, cache: false }
       - env: { ARCH: "${{ matrix.arch }}" }
         run: ci/build.sh "$ARCH"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with: { name: "packages-${{ matrix.arch }}", path: "dist/costql-agent-*.tar.gz", if-no-files-found: error }
   image:
     needs: [on-main, targets]
@@ -50,7 +50,7 @@ jobs:
       - id: co
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
-      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with: { registry: ghcr.io, username: "${{ github.actor }}", password: "${{ github.token }}" }
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - id: push
@@ -66,13 +66,13 @@ jobs:
         run: mkdir -p "digests-$ARCH" && touch "digests-$ARCH/${DIGEST#sha256:}"
       - id: updig
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with: { name: "digests-${{ matrix.arch }}", path: "digests-${{ matrix.arch }}/", if-no-files-found: warn }
       - name: Without a pushed image, keep it for the scans (part 3's contract)
         if: ${{ failure() && steps.co.outcome == 'success' && (steps.push.outputs.digest == '' || steps.updig.outcome == 'failure') }}
         run: mkdir -p smoke && docker buildx build --platform "linux/$ARCH" --output "type=docker,dest=smoke/image.tar" .
       - if: ${{ failure() && steps.co.outcome == 'success' && (steps.push.outputs.digest == '' || steps.updig.outcome == 'failure') }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with: { name: "smoke-image-${{ matrix.arch }}", path: smoke/image.tar, if-no-files-found: warn }
   index:
     needs: [image]
@@ -84,10 +84,10 @@ jobs:
         with: { egress-policy: audit }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
-      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with: { registry: ghcr.io, username: "${{ github.actor }}", password: "${{ github.token }}" }
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { pattern: "digests-*", path: digests/ }
       - id: idx
         name: The two-platform index, tagged with the version
@@ -116,7 +116,7 @@ jobs:
       - id: go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with: { go-version-file: go.mod, cache: false }
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { name: packages-amd64, path: in/packages-amd64 }
       - name: Rebuild the amd64 binary on this runner and compare (also without the archive, to say so)
         if: ${{ !cancelled() && steps.co.outcome == 'success' && steps.go.outcome == 'success' }}
@@ -131,7 +131,7 @@ jobs:
         run: jq -e '.equal == true' out/reproducible.json
       - if: always()  # the evidence; if it cannot be kept, the report takes the result from the job output
         continue-on-error: true
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with: { name: reproducible, path: out/reproducible.json, if-no-files-found: warn }
   publish:
     # no checkout: nothing from the tag runs with these grants. It needs every gate: the full build, the index,
@@ -151,19 +151,19 @@ jobs:
     steps:
       - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with: { egress-policy: audit }
-      - uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3.9.1
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { pattern: packages-*, path: dist/, merge-multiple: true }
       - name: An archive for every release target
         env: { TARGETS: "${{ needs.targets.outputs.include }}" }
         run: for a in $(jq -r '.[].arch' <<< "$TARGETS"); do ls "dist/costql-agent-"*"-linux-$a.tar.gz"; done
-      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with: { registry: ghcr.io, username: "${{ github.actor }}", password: "${{ github.token }}" }
       - name: Sign the image index (keyless)
         run: cosign sign --yes "$IMAGE@$DIGEST"
-      - uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with: { subject-name: ghcr.io/pulsusiq/costql-agent, subject-digest: "${{ needs.index.outputs.index-digest }}", push-to-registry: true }
-      - uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with: { subject-path: "dist/costql-agent-*.tar.gz" }
       - name: Checksums, signed (keyless)
         working-directory: dist
@@ -183,7 +183,7 @@ jobs:
       # the files the Release carries, verified above, for security-publish to attach: the one job that writes to
       # the Release, with the one keep-stage-replace rule (no checkout runs with these grants either)
       - id: files
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-files
           path: |
@@ -216,19 +216,19 @@ jobs:
         with: { persist-credentials: false }
       # the scan artifacts only: "security-*" would also find an earlier attempt's security-report bundle
       - if: ${{ !cancelled() }}
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { name: security-source, path: in/security-source }
       - if: ${{ !cancelled() }}
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { pattern: "security-image-*", path: in/ }
       - if: ${{ !cancelled() }}
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { pattern: "security-binary-*", path: in/ }
       - if: ${{ !cancelled() }}
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { pattern: "digests-*", path: in/ }
       - if: ${{ !cancelled() }}
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { name: reproducible, path: in/reproducible }
       - name: The comparison's result, from the job that made it
         # the job's output is this attempt's comparison; the artifact found by name could be an earlier
@@ -289,7 +289,7 @@ jobs:
           exit 1
       - id: bundle  # its id is how security-publish asks for this attempt's bundle (part 4d)
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with: { name: security-report, path: out/, if-no-files-found: warn }
 
   on-main:
@@ -332,29 +332,29 @@ jobs:
       # bundle where it was staged and from its scan artifact otherwise. The bundle is the one the report job
       # stored in the attempt it ran (by id: a name could find an earlier attempt's); none stored, none taken
       - if: ${{ !cancelled() && needs.security-report.outputs.bundle-id != '' }}
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { artifact-ids: "${{ needs.security-report.outputs.bundle-id }}", path: out/, merge-multiple: true }
       - if: ${{ !cancelled() }}
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { name: security-source, path: in/security-source }
       - if: ${{ !cancelled() }}
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { pattern: "security-image-*", path: in/ }
       - if: ${{ !cancelled() }}
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { pattern: "security-binary-*", path: in/ }
       # the release files publish verified in this attempt (by id), attached by the step below like every
       # other file; an attached signature bundle that verifies the SHA256SUMS being published is kept
       - id: files
         if: ${{ !cancelled() && needs.publish.outputs.release-files != '' }}
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { artifact-ids: "${{ needs.publish.outputs.release-files }}", path: in/release-files, merge-multiple: true }
       - name: The verified files reached this job (else nothing is published)
         if: ${{ !cancelled() && steps.files.outcome != 'success' }}
         run: |
           echo "::error::the files publish verified could not be downloaded here: nothing is published"
           exit 1
-      - uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3.9.1
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
       - name: Keep an attached signature bundle that verifies
         if: ${{ !cancelled() && steps.files.outcome == 'success' }}
         env:
@@ -581,6 +581,6 @@ jobs:
           fi
           exit $rc
       - if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with: { name: security-publish-checksums, path: publish-out/, if-no-files-found: ignore }
 
