@@ -8,7 +8,7 @@ toolchain go1.27.5
 
 require (
 	github.com/gowebpki/jcs v1.0.2
-	github.com/parquet-go/parquet-go v0.34.0
+	github.com/parquet-go/parquet-go v0.34.1
 	gopkg.in/yaml.v3 v3.0.1
 )
 
