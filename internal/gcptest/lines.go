@@ -12,6 +12,12 @@ import (
 // that is not in it is null.
 type Line map[string]string
 
+// Loaded is the line loaded at a time other than its export_time, as microseconds
+// in a column that no statement asks for.
+func (l Line) Loaded(at time.Time) Line { return l.With(Line{loadedColumn: micros(at)}) }
+
+const loadedColumn = "loaded_us"
+
 // ReadColumns are the columns of read.sql, without row_key.
 var ReadColumns = strings.Fields(`billing_account_id usage_day invoice_month publisher_type cost_type usage_start_us usage_end_us export_us
 	service_id service_description sku_id sku_description project_id project_name project project_labels labels system_labels tags

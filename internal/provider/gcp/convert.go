@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/pulsusiq/costql-agent/internal/dec"
@@ -313,9 +312,7 @@ func (r *reader) revised(cost, units amount) price {
 // names are the lookups that say who and what stands behind the line.
 func (c *charge) names() {
 	service, sku := c.text("service_description"), c.text("sku_description")
-	serviceRow, known := lookup(services, func(row serviceRow) bool {
-		return strings.HasPrefix(service, row.start) && strings.Contains(sku, row.text)
-	})
+	serviceRow, known := serviceOf(service, sku)
 	c.service = serviceRow.category
 	c.note("service_description", known || service == "")
 	transaction, publisher := c.text("transaction_type"), c.text("publisher_type")

@@ -47,6 +47,12 @@ var services = func() []serviceRow {
 	return append(rows, serviceRow{"", "", "Other"})
 }()
 
+func serviceOf(service, sku string) (row serviceRow, known bool) {
+	return lookup(services, func(row serviceRow) bool {
+		return strings.HasPrefix(service, row.start) && strings.Contains(sku, row.text)
+	})
+}
+
 // adjustmentRow is what an adjustment's type makes of its line.
 type adjustmentRow struct {
 	kind       string

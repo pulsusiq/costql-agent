@@ -50,7 +50,8 @@ type Change struct {
 	Scope        ScopeKey
 	Day          string // the usage day, YYYY-MM-DD, UTC
 	LatestExport int64  // microseconds
-	NewLines     uint64 // how many are new; sizes the provider's batches
+	After        int64  // new means exported after this; microseconds
+	NewLines     uint64 // how many are new; a read that gives fewer has lost some
 }
 
 // Found is what a run starts from.

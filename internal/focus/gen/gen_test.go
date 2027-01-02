@@ -33,6 +33,9 @@ func TestGenRefuses(t *testing.T) {
 	if !strings.Contains(out.String(), `{Name: "EffectiveCost", Kind: Decimal, Level: "Mandatory", Nullable: false}`) {
 		t.Fatalf("generated:\n%s", out.String())
 	}
+	if !strings.Contains(out.String(), "381876ab3ede90dcf23b74ea92af70c9c044a189") {
+		t.Errorf("the commit that CI fetches is not in the header:\n%.200s", out.String())
+	}
 	for _, c := range []struct{ name, body string }{
 		{"noid.md", strings.Replace(goodColumn, "## Column ID", "## Identifier", 1)},
 		{"notype.md", strings.Replace(goodColumn, "| Data type | Decimal |\n", "", 1)},

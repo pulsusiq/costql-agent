@@ -265,6 +265,67 @@ func TestLinesDuringARun(t *testing.T) {
 	f.wantSent("the second run", 4, "2026-12-30 202612 [1 1798864512329529 4] published", "2027-01-01 202701 [1 1798864512329529 3] published")
 }
 
+// TestLoadedAfterMidnight: a line stamped before midnight stands in the next day's partition.
+func TestLoadedAfterMidnight(t *testing.T) {
+	f := newFixture(t, "2026-12-30", "2027-01-02T04:36")
+	stamped := time.Date(2027, 1, 1, 23, 59, 59, 0, time.UTC).UnixMicro()
+	f.export.Add(charge("2026-12-30T10:00", "202612", stamped-2), charge("2026-12-30T11:00", "202612", stamped-1),
+		charge("2026-12-30T12:00", "202612", stamped).Loaded(gcptest.At("2027-01-02T00:10")))
+	f.want("the run", f.run("gcp-a"), run.OK, 0)
+	f.wantSent("the run", 0, fmt.Sprintf("2026-12-30 202612 [1 %d 3] published", stamped))
+}
+
+// TestLinesMissing: a day of which the read has fewer new lines than the discovery counted is not sent.
+func TestLinesMissing(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		day  string // of the line that is loaded late
+	}{{"a day with older lines", "2026-12-31T13:00"}, {"a day without", "2027-01-01T10:00"}} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newFixture(t, "2026-12-30", "2027-01-01T20:00")
+			f.export.Add(charge("2026-12-30T10:00", "202612", newest-9), charge("2026-12-31T10:00", "202612", newest-9),
+				charge("2026-12-31T11:00", "202612", newest-9), charge("2026-12-31T12:00", "202612", newest-9))
+			f.want("the first run", f.run("gcp-a"), run.OK, 0)
+			watermark := *f.source("gcp-a").Watermark
+			f.at("2027-01-05T12:00")
+			f.export.Add(charge("2026-12-30T11:00", "202612", newest), charge(c.day, "202612", newest).Loaded(gcptest.At("2027-01-04T10:00")))
+			got := f.run("gcp-a")
+			f.want("the second run", got, run.Failed, 3)
+			if got.Reason != "lines_missing" {
+				t.Errorf("reason %s", got.Reason)
+			}
+			f.wantSent("the second run", 2, fmt.Sprintf("2026-12-30 202612 [1 %d 2] published", newest))
+			if after := f.source("gcp-a").Watermark; after == nil || *after != watermark {
+				t.Errorf("the watermark moved from %d", watermark)
+			}
+			if want := `"day":"` + c.day[:10] + `","bill":"202612","counted":1,"read":0`; !strings.Contains(f.logs.String(), want) {
+				t.Errorf("no %s in %s", want, f.logs.String())
+			}
+			// The next source, over an export of its own.
+			export := gcptest.New(t)
+			export.Add(charge("2026-12-30T10:00", "202612", newest))
+			f.google = httptest.NewServer(export)
+			t.Cleanup(f.google.Close)
+			f.want("the second source", f.run("gcp-b"), run.OK, 0)
+		})
+	}
+}
+
+// TestLineBetweenStatements: more lines than the discovery counted are no fault.
+func TestLineBetweenStatements(t *testing.T) {
+	f := newFixture(t, "2026-12-30", "2027-01-02T04:36")
+	f.export.Add(charge("2026-12-30T10:00", "202612", newest))
+	added := false
+	f.export.SetKnobs(gcptest.Knobs{Before: func(r gcptest.Request) {
+		if r.Statement == statements.Read && !added {
+			added = true
+			f.export.Add(charge("2026-12-30T11:00", "202612", newest-1))
+		}
+	}})
+	f.want("the run", f.run("gcp-a"), run.OK, 0)
+	f.wantSent("the run", 0, "2026-12-30 202612 [1 1798864512329524 2] published")
+}
+
 func TestIdleAccount(t *testing.T) {
 	f := newFixture(t, "2026-12-10", "2026-12-10T23:30")
 	f.export.Add(charge("2026-12-10T10:00", "202612", gcptest.At("2026-12-10T12:00").UnixMicro()))

@@ -409,7 +409,13 @@ func (a arguments) texts(name string) []string {
 const dayMicros = 24 * 60 * 60 * 1_000_000
 
 // partition is the first instant of the day that a line was loaded on.
-func partition(line Line) int64 { return line.integer("export_us") / dayMicros * dayMicros }
+func partition(line Line) int64 {
+	column := "export_us"
+	if _, set := line[loadedColumn]; set {
+		column = loadedColumn
+	}
+	return line.integer(column) / dayMicros * dayMicros
+}
 
 var pacific = func() *time.Location {
 	zone, err := time.LoadLocation("US/Pacific")

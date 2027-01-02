@@ -205,6 +205,24 @@ func TestPricing(t *testing.T) {
 	}
 }
 
+// TestServiceNames: Google's SKU pages and its export's page spell several services differently.
+func TestServiceNames(t *testing.T) {
+	usual := readGolden(t, "G01").Lines[0]
+	for name, category := range map[string]string{
+		"Cloud Spanner": "Databases", "Cloud Bigtable": "Databases", "Cloud Firestore": "Databases", "Cloud Memorystore for Redis": "Databases", "AlloyDB": "Databases",
+		"Cloud Pub/Sub": "Integration", "Cloud Dataflow": "Analytics", "Cloud Filestore": "Storage",
+		"Cloud Key Management Service (KMS)": "Security", "Source Repository": "Developer Tools", "Stackdriver": "Management and Governance",
+	} {
+		line := over(usual, cells{"service_description": &name})
+		if got := text(converted(t, []cells{line})[0]["ServiceCategory"]); got != category {
+			t.Errorf("%s: %s, want %s", name, got, category)
+		}
+		if _, known := serviceOf(name, ""); !known {
+			t.Errorf("%s is logged as unknown", name)
+		}
+	}
+}
+
 // TestNotANumber: the day stops, with row and column and without the value.
 func TestNotANumber(t *testing.T) {
 	for _, c := range []struct{ column, value string }{{"cost", "MARKER"}, {"usage_amount", "1e30"}, {"credits", "MARKER"}, {"cost", ""}} {
