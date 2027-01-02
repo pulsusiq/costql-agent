@@ -87,7 +87,7 @@ func converted(t *testing.T, lines []cells) []cells {
 		return row, nil
 	}
 	var all []delivery
-	if err := f.google.(*google).cut(source, drain(&all)); err != nil {
+	if err := cut(source, unknowns{}, drain(&all)); err != nil {
 		t.Fatal(err)
 	}
 	var out []cells

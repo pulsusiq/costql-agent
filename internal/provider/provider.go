@@ -88,6 +88,9 @@ type Report struct {
 	Warnings     []string
 }
 
+// NoLine is what a check warns of, and a run logs, when nothing has been exported yet.
+const NoLine = "the export has no line"
+
 // Kind is how a source ends when its export cannot be read.
 type Kind string
 

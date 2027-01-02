@@ -112,7 +112,7 @@ func TestNoLogin(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { requests++ }))
 	defer server.Close()
 	f := newFixture(t, "2026-12-02")
-	google, err := newGoogle(reach{login: googleLogin, baseURL: server.URL, clock: f.clock}, node(t, gcptest.Settings("2026-12-02")), f.google.(*google).log)
+	google, err := newGoogle(reach{login: googleLogin(), baseURL: server.URL, clock: f.clock}, node(t, gcptest.Settings("2026-12-02")), f.google.(*google).bigquery.log)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -1,0 +1,14 @@
+{"mapping_version": 1, "focus_version": "1.5", "datasets": ["CostAndUsage"], "connector": "gcp",
+ "sequence_elements": ["mapping_version", "export_time_us", "row_count"],
+ "scope_keys": ["BillingAccountId", "invoice_month", "ChargePeriodStart"],
+ "time": {"granularity": "hour", "export_delay_hours": 24},
+ "providers": ["Google Cloud"], "other_providers": true, "resource_id": {"unique": true},
+ "conditions": ["IncludesUsageMeasurement", "IncludesProvisionedResources", "IncludesUnitPricing",
+  "IncludesCommitmentDiscounts", "IncludesCapacityReservations", "IncludesSubAccounts", "IncludesRegions",
+  "IncludesAvailabilityZones", "IncludesTags", "IncludesMultiplePricingCategories",
+  "IncludesPricingBillingCurrencyDifferences"],
+ "unsupplied": [
+  {"column": "ServiceName", "rows": [[{"column": "ServiceName", "is": "null"}]]},
+  {"column": "ServiceProviderName", "rows": [[{"column": "ServiceProviderName", "is": "null"}]]},
+  {"column": "InvoiceIssuerName", "rows": [[{"column": "InvoiceIssuerName", "is": "null"}]]},
+  {"column": "ListCost", "rows": [[{"column": "x_AgentRule", "is": "=", "value": "R1c"}]]}]}

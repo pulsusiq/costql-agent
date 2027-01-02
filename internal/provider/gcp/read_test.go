@@ -100,7 +100,7 @@ func TestBatches(t *testing.T) {
 // TestUnknownValues: one line a column with the count and the first one's place, and not the value.
 func TestUnknownValues(t *testing.T) {
 	f := newFixture(t, "2026-11-02")
-	line := gcptest.Charge("2026-11-15T10:00", "202611", "1", gcptest.At("2026-11-15T10:00").UnixMicro()).With(gcptest.Line{
+	line := gcptest.Charge("2026-11-15T10:00", "202611", "1", gcptest.At("2026-11-15T10:00").UnixMicro()).With(gcptest.Line{ //nolint:gosec // invented
 		"service_description": "MARKER", "cost_type": "MARKER", "usage_unit": "MARKER", "credits": `[{"type":"MARKER","name":"MARKER","amount":"0"}]`})
 	f.export.Add(line, line)
 	f.readAll()

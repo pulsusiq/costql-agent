@@ -4,6 +4,7 @@ package gcp
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"time"
@@ -11,21 +12,14 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/pulsusiq/costql-agent/internal/clock"
-	"github.com/pulsusiq/costql-agent/internal/focus"
 	"github.com/pulsusiq/costql-agent/internal/manifest"
 	"github.com/pulsusiq/costql-agent/internal/provider"
+	"github.com/pulsusiq/costql-agent/internal/provider/gcp/statements"
 )
 
-// reach is how BigQuery is reached.
-type reach struct {
-	login   func(ctx context.Context) (*http.Client, error) // asked before each request
-	baseURL string
-	clock   clock.Clock
-}
-
 // New makes the provider of a source from its settings.
-func New(id string, block yaml.Node, log *slog.Logger) (provider.Provider, error) {
-	return newGoogle(reach{login: googleLogin, baseURL: googleURL, clock: clock.Wall}, block, log)
+func New(_ string, block yaml.Node, log *slog.Logger) (provider.Provider, error) {
+	return newGoogle(reach{login: googleLogin(), baseURL: googleURL, clock: clock.Wall}, block, log)
 }
 
 // At is New for an address other than Google's, asked through client: for tests.
@@ -37,54 +31,129 @@ func At(client *http.Client, baseURL string, clk clock.Clock) provider.Factory {
 	}
 }
 
-const googleURL = "https://bigquery.googleapis.com"
-
-func googleLogin(ctx context.Context) (*http.Client, error) { return nil, nil }
-
-// MappingVersion is the version of the conversion.
-const MappingVersion = 1
-
-func newGoogle(r reach, block yaml.Node, log *slog.Logger) (*google, error) { return &google{}, nil }
-
-// bounds are the first instant of a bill and the next one's.
-func bounds(month string) (begins, ends time.Time) { return begins, ends }
-
-// columnRule is a column and where its value comes from.
-type columnRule struct {
-	name  string
-	value func(*charge) focus.Value
-}
-
-type charge struct{}
-
-var columns []columnRule
-
-// lineColumns are the columns of read.sql, in its order.
-var lineColumns []string
-
+// google is one source's export.
 type google struct {
+	settings settings
 	manifest manifest.Manifest
-	log      *slog.Logger
+	bigquery *bigquery
 }
 
-func (g *google) cut(next func() ([]*string, error), emit func(provider.Delivery) error) error {
-	return nil
+func newGoogle(r reach, block yaml.Node, log *slog.Logger) (*google, error) {
+	s, err := readSettings(block)
+	if err != nil {
+		return nil, err
+	}
+	m, err := ownManifest()
+	if err != nil {
+		return nil, err
+	}
+	return &google{settings: s, manifest: m, bigquery: &bigquery{reach: r, settings: s, log: log}}, nil
 }
 
-func (g *google) Manifest() manifest.Manifest          { return g.manifest }
-func (g *google) Columns() []focus.Column              { return nil }
-func (g *google) Start() provider.Start                { return provider.Start{} }
-func (g *google) Bills(day string) []provider.ScopeKey { return nil }
-func (g *google) EmptySequence() provider.Sequence     { return nil }
-func (g *google) Sends(change provider.Change) bool    { return false }
-func (g *google) EffectiveIsBilled() bool              { return false }
+func (g *google) Manifest() manifest.Manifest { return g.manifest }
 
+func (g *google) Start() provider.Start {
+	return provider.Start{Day: g.settings.StartDay, Export: g.settings.ExportTable}
+}
+
+func (g *google) EmptySequence() provider.Sequence { return provider.Sequence{0, 0, 0} }
+
+// EffectiveIsBilled: the export spreads no purchase over months.
+func (g *google) EffectiveIsBilled() bool { return true }
+
+// errOtherAccount: PulsusDB has one billing account for the source, and it cannot be changed.
+var errOtherAccount = &provider.Error{Kind: provider.Failed, Text: "the export has lines of another billing account than billing_account"}
+
+// changedParameters are those of changed.sql: without a watermark all since the
+// first instant of the oldest bill that runs on start_day.
+func (g *google) changedParameters(since *int64) []parameter {
+	oldest := billsOn(g.settings.StartDay)[0]
+	if since == nil {
+		begins, _ := bounds(oldest)
+		first := begins.UnixMicro()
+		since = &first
+	}
+	return []parameter{integerParameter("since", *since), textParameter("oldest_bill", oldest)}
+}
+
+// Changed finds the days and bills with lines exported after since.
 func (g *google) Changed(ctx context.Context, runStart time.Time, since *int64) (provider.Found, error) {
-	return provider.Found{}, nil
+	rows, err := g.bigquery.run(ctx, statements.Changed, changedColumns, g.changedParameters(since))
+	if err != nil {
+		return provider.Found{}, err
+	}
+	found := provider.Found{ReadAt: runStart}
+	err = rows.each(func(row record) error {
+		if row.text("billing_account_id") != g.settings.BillingAccount {
+			return errOtherAccount
+		}
+		latest, err := row.integer("latest_export_us")
+		if err != nil {
+			return err
+		}
+		lines, err := row.integer("new_lines")
+		if err != nil {
+			return err
+		}
+		scope := scopeOf(row)
+		found.Changes = append(found.Changes, provider.Change{Scope: scope, Day: scope.Day(), LatestExport: latest, NewLines: uint64(lines)}) //nolint:gosec // a count
+		found.Until = max(found.Until, latest)
+		return nil
+	})
+	return found, err
 }
 
-func (g *google) Read(ctx context.Context, changes []provider.Change, until int64, emit func(provider.Delivery) error) error {
-	return nil
+// Check asks Google about the two statements of a run without running them, and
+// then where the export begins.
+func (g *google) Check(ctx context.Context) (provider.Report, error) {
+	now := g.bigquery.clock.Now()
+	first := make([]provider.Change, 0, 2)
+	for _, scope := range g.Bills(g.settings.StartDay) {
+		first = append(first, provider.Change{Scope: scope, Day: scope.Day(), LatestExport: now.UnixMicro()})
+	}
+	report := provider.Report{StartDay: g.settings.StartDay}
+	for _, statement := range []struct {
+		name       string
+		parameters []parameter
+	}{{statements.Changed, g.changedParameters(nil)}, {statements.Read, readParameters(first, now.UnixMicro())}} {
+		read, err := g.bigquery.plan(ctx, statement.name, statement.parameters)
+		if err != nil {
+			return provider.Report{}, err
+		}
+		report.ReadBytes += read
+	}
+	rows, err := g.bigquery.run(ctx, statements.First, firstColumns, []parameter{textParameter("billing_account", g.settings.BillingAccount)})
+	if err != nil {
+		return provider.Report{}, err
+	}
+	if err := rows.each(func(row record) error { return addFirst(&report, row) }); err != nil {
+		return provider.Report{}, err
+	}
+	switch {
+	case report.Lines == 0:
+		report.Warnings = append(report.Warnings, provider.NoLine)
+	case report.FirstDay >= report.StartDay:
+		report.Warnings = append(report.Warnings, fmt.Sprintf("the first line is on or after start_day, on %s: if the export was switched on during that day, start_day is the day after", report.FirstDay))
+	}
+	return report, nil
 }
 
-func (g *google) Check(ctx context.Context) (provider.Report, error) { return provider.Report{}, nil }
+// addFirst puts first.sql's row into a report.
+func addFirst(report *provider.Report, row record) error {
+	lines, err := row.integer("new_lines")
+	if err != nil {
+		return err
+	}
+	others, err := row.integer("other_accounts")
+	if err != nil {
+		return err
+	}
+	if others > 0 {
+		return errOtherAccount
+	}
+	report.FirstDay, report.Lines = row.text("first_day"), uint64(lines) //nolint:gosec // a count
+	if lines > 0 {
+		report.NewestExport, err = row.integer("latest_export_us")
+	}
+	return err
+}
