@@ -11,16 +11,19 @@ import (
 	"github.com/gowebpki/jcs"
 	"github.com/parquet-go/parquet-go"
 	"github.com/parquet-go/parquet-go/format"
+
 	"github.com/pulsusiq/costql-agent/internal/closing"
+	"github.com/pulsusiq/costql-agent/internal/focus"
 )
 
 // partDigests decodes a Parquet part with parquet-go's generic reader, never the
-// agent's code, and returns each row's digest; it adds each billing currency's
-// BilledCost and EffectiveCost to sums.
-func partDigests(b []byte, sums map[string][2]*big.Int) (_ [][32]byte, err error) {
+// agent's code, and returns each row's digest and the nulls where FOCUS allows
+// none; it adds each billing currency's BilledCost and EffectiveCost to sums.
+// first is the delivery's ordinal of the part's first row.
+func partDigests(b []byte, number int, first uint64, sums map[string][2]*big.Int) (_ [][32]byte, faults []Failure, err error) {
 	f, err := parquet.OpenFile(bytes.NewReader(b), int64(len(b)))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	fields := f.Schema().Fields()
 	col := map[string]int{}
@@ -61,13 +64,18 @@ func partDigests(b []byte, sums map[string][2]*big.Int) (_ [][32]byte, err error
 					vals[c] = string(v.ByteArray())
 				}
 			}
+			for c := range fields {
+				if name := fields[c].Name(); vals[c] == nil && notNull[name] {
+					faults = append(faults, Failure{Part: &number, RowOrdinal: first + uint64(len(out)), Column: name, Check: "not_null"})
+				}
+			}
 			raw, err := json.Marshal(vals)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			line, err := jcs.Transform(raw)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			out = append(out, sha256.Sum256(append(line, '\n')))
 			if hasCur && vals[cur] != nil {
@@ -86,13 +94,25 @@ func partDigests(b []byte, sums map[string][2]*big.Int) (_ [][32]byte, err error
 			}
 		}
 		if err == io.EOF {
-			return out, nil
+			return out, faults, nil
 		}
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 }
+
+// notNull are the Mandatory columns that may not be null, but for the three that a manifest's unsupplied can name.
+var notNull = func() map[string]bool {
+	names := map[string]bool{}
+	for _, c := range focus.Columns15() {
+		names[c.Name] = c.Level == "Mandatory" && !c.Nullable
+	}
+	for _, name := range []string{"ServiceName", "ServiceProviderName", "InvoiceIssuerName"} {
+		delete(names, name)
+	}
+	return names
+}()
 
 func fmt12(x *big.Int) string {
 	s := new(big.Int).Abs(x).String()

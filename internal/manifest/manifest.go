@@ -15,21 +15,22 @@ import (
 	"github.com/gowebpki/jcs"
 )
 
-// Manifest is a capability manifest: its bytes, as sent, its mapping version and
-// the SHA-256 of its RFC 8785 form.
+// Manifest is a capability manifest: its bytes, as sent, its mapping version, the
+// SHA-256 of its RFC 8785 form, and whether a sequence begins with the version.
 type Manifest struct {
 	Bytes          []byte
 	MappingVersion uint64
 	SHA256         string
+	VersionFirst   bool
 }
 
-// Load reads a manifest file; the agent reads only its mapping_version.
+// Load reads a manifest file.
 func Load(path string) (Manifest, error) {
 	b, err := os.ReadFile(filepath.Clean(path))
 	if err != nil {
 		return Manifest{}, err
 	}
-	m, err := parse(b)
+	m, err := Parse(b)
 	if err != nil {
 		return Manifest{}, fmt.Errorf("%s: %w", path, err)
 	}
@@ -38,7 +39,8 @@ func Load(path string) (Manifest, error) {
 
 var errVersion = errors.New("mapping_version is not a non-negative integer")
 
-func parse(b []byte) (Manifest, error) {
+// Parse reads a manifest. What the agent does not need of it, PulsusDB checks.
+func Parse(b []byte) (Manifest, error) {
 	d := json.NewDecoder(bytes.NewReader(b))
 	d.UseNumber()
 	var obj map[string]any
@@ -58,5 +60,7 @@ func parse(b []byte) (Manifest, error) {
 		return Manifest{}, err
 	}
 	sum := sha256.Sum256(canon)
-	return Manifest{Bytes: b, MappingVersion: r.Num().Uint64(), SHA256: hex.EncodeToString(sum[:])}, nil
+	elements, _ := obj["sequence_elements"].([]any)
+	return Manifest{Bytes: b, MappingVersion: r.Num().Uint64(), SHA256: hex.EncodeToString(sum[:]),
+		VersionFirst: len(elements) > 0 && elements[0] == "mapping_version"}, nil
 }

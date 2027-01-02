@@ -5,7 +5,10 @@ package dec
 import (
 	"encoding/binary"
 	"errors"
+	"math"
+	"math/big"
 	"math/bits"
+	"strings"
 )
 
 // Scale is the number of decimal places every value carries.
@@ -187,4 +190,85 @@ func (d D) Bytes() [16]byte {
 	binary.BigEndian.PutUint64(b[:8], d.hi)
 	binary.BigEndian.PutUint64(b[8:], d.lo)
 	return b
+}
+
+// Neg is -d.
+func (d D) Neg() D { return d.negate() }
+
+// Cmp is -1, 0 or 1 as d is below, equal to or above e.
+func (d D) Cmp(e D) int {
+	switch {
+	case d == e:
+		return 0
+	case d.neg() != e.neg():
+		if d.neg() {
+			return -1
+		}
+		return 1
+	case d.greater(e): // of one sign, two's complement keeps the order
+		return 1
+	}
+	return -1
+}
+
+// IsZero says whether d is 0.
+func (d D) IsZero() bool { return d == D{} }
+
+// Short is the text without trailing zeros, for an ID.
+func (d D) Short() string {
+	return strings.TrimSuffix(strings.TrimRight(d.String(), "0"), ".")
+}
+
+// one is 10^12 units.
+var one = big.NewInt(1_000_000_000_000)
+
+func (d D) units() *big.Int {
+	m := d.abs()
+	n := new(big.Int).SetUint64(m.hi)
+	n.Lsh(n, 64).Or(n, new(big.Int).SetUint64(m.lo))
+	if d.neg() {
+		n.Neg(n)
+	}
+	return n
+}
+
+// quotient is numerator÷denominator units, rounded half to even.
+func quotient(numerator, denominator *big.Int) (D, error) {
+	negative := numerator.Sign()*denominator.Sign() < 0
+	divisor := new(big.Int).Abs(denominator)
+	units, rest := new(big.Int).QuoRem(new(big.Int).Abs(numerator), divisor, new(big.Int))
+	if half := rest.Lsh(rest, 1).Cmp(divisor); half > 0 || half == 0 && units.Bit(0) == 1 {
+		units.Add(units, big.NewInt(1))
+	}
+	if units.BitLen() > 127 {
+		return D{}, ErrRange
+	}
+	d := D{hi: new(big.Int).Rsh(units, 64).Uint64(), lo: new(big.Int).And(units, new(big.Int).SetUint64(math.MaxUint64)).Uint64()}
+	if d.greater(max) {
+		return D{}, ErrRange
+	}
+	if negative {
+		d = d.negate()
+	}
+	return d, nil
+}
+
+// FromFloat is the float's exact value, rounded half to even at 12 places.
+func FromFloat(f float64) (D, error) {
+	exact := new(big.Rat).SetFloat64(f)
+	if exact == nil {
+		return D{}, ErrSyntax // not a number, or infinite
+	}
+	return quotient(new(big.Int).Mul(exact.Num(), one), exact.Denom())
+}
+
+// ErrDivision is a division by 0.
+var ErrDivision = errors.New("division by 0")
+
+// MulDivRound is x·a÷b, rounded half to even at 12 places.
+func MulDivRound(x, a, b D) (D, error) {
+	if b.IsZero() {
+		return D{}, ErrDivision
+	}
+	return quotient(new(big.Int).Mul(x.units(), a.units()), b.units())
 }

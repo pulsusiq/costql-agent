@@ -1,6 +1,7 @@
-// Package pulsustest is a test PulsusDB: the import endpoints of CostQL v1.22
-// part 1 §8 ("Pushed deliveries", "Provider sequence", the import lifecycle),
-// with knobs for the verdicts it does not compute. Only tests import it.
+// Package pulsustest is a test PulsusDB: the endpoints that take a bill, as
+// PulsusDB's docs/api.md §11 has them, with knobs for what it does not decide
+// itself. What it answers is pinned by Exchanges, which also runs against a
+// PulsusDB. Only tests import it.
 package pulsustest
 
 import (
@@ -26,8 +27,9 @@ import (
 	"github.com/pulsusiq/costql-agent/internal/closing"
 )
 
-// Failure is one failing row, column and check.
+// Failure is one fault; Part is null when it is the delivery's.
 type Failure struct {
+	Part       *int   `json:"part"`
 	RowOrdinal uint64 `json:"row_ordinal"`
 	Column     string `json:"column"`
 	Check      string `json:"check"`
@@ -94,9 +96,10 @@ type Request struct {
 
 // Knobs drive what the stub does not decide itself.
 type Knobs struct {
-	Failures     []Failure   // import-check failures reported at step 3
-	LoadFailures int         // replay-eligible failures before a load succeeds
-	HoldAt       string      // staged, validated, loaded or ready: an import stops there until cleared
+	Failures     []Failure   // faults that the check finds besides its own
+	LoadFailures int         // loads that fail before one succeeds
+	LoadStuck    bool        // a load fails once LoadFor has passed on Server.Now since it began
+	HoldAt       string      // committed or validated: an import stops there until cleared
 	Release      func() bool // when set, HoldAt holds only while it answers false: a publication at a given time
 	Inject       []Inject
 	Drop         []int // request ordinals acted on and left unanswered, the connection closed
@@ -125,7 +128,11 @@ type ImportInfo struct {
 	ControlTotals map[string]Totals
 	Failures      []Failure
 	ValidateOnly  bool
+	SourceReadAt  string
 }
+
+// LoadFor is how long a PulsusDB looks for a bill's lines on every server.
+const LoadFor = 10 * time.Minute
 
 // ActiveInfo is a scope's active publication.
 type ActiveInfo struct {
@@ -138,7 +145,7 @@ type ActiveInfo struct {
 type manifestRec struct {
 	sha   string
 	elems int
-	body  []byte
+	byDay bool // sent by day: each create says when its export was read
 }
 
 type active struct {
@@ -148,6 +155,8 @@ type active struct {
 
 type source struct {
 	tenant, id string
+	content    string   // the registration's hash, when it came by a request
+	accounts   []string // the billing accounts it sends; nil: any
 	manifests  map[uint64]manifestRec
 	newest     uint64
 	registered bool
@@ -161,7 +170,7 @@ type part struct {
 	sha     string
 	digests [][32]byte
 	sums    map[string][2]*big.Int
-	bad     bool
+	faults  []Failure
 }
 
 type createReq struct {
@@ -174,31 +183,33 @@ type createReq struct {
 	FocusVersion    string            `json:"focus_version"`
 	Format          string            `json:"format"`
 	RowsPerPart     uint64            `json:"rows_per_part"`
-	PartCount       int               `json:"part_count"`
+	PartCount       uint64            `json:"part_count"`
 	RowCount        uint64            `json:"row_count"`
 	ContentHash     string            `json:"content_hash"`
 	ControlTotals   map[string]Totals `json:"control_totals"`
 	ValidateOnly    bool              `json:"validate_only"`
 	Manifest        json.RawMessage   `json:"manifest"`
-	SourceFailure   string            `json:"source_failure"`
+	SourceReadAt    *string           `json:"source_read_at"`
 }
 
 type imp struct {
-	id             string
-	src            *source
-	c              createReq
-	elems          int
-	state          string
-	reason         string
-	failures       []Failure
-	replayEligible bool
-	parts          map[int]*part
-	totals         map[string]Totals
+	id         string
+	src        *source
+	c          createReq
+	elems      int
+	state      string
+	reason     string
+	failures   []Failure
+	parts      map[int]*part
+	totals     map[string]Totals
+	loadFailed bool      // a load of it has failed once
+	loadBegan  time.Time // when it was last set to be loaded
 }
 
 // Server is the test PulsusDB, an http.Handler.
 type Server struct {
 	AuthUser, AuthPass string
+	Now                func() time.Time // what LoadStuck goes by; nil: the system clock
 
 	mu      sync.Mutex
 	knobs   Knobs
@@ -215,15 +226,28 @@ func New() *Server {
 	return &Server{tenants: map[string]map[string]*source{}, byID: map[string]*imp{}, left: map[*Match]int{}}
 }
 
-// AddSource registers a cost source of a tenant (PulsusDB's AT118; the agent registers none).
+// AddSource registers a source of a tenant that takes any billing account; the agent registers none.
 func (s *Server) AddSource(tenant, id string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.tenants[tenant] == nil {
 		s.tenants[tenant] = map[string]*source{}
 	}
-	s.tenants[tenant][id] = &source{tenant: tenant, id: id, manifests: map[uint64]manifestRec{},
+	s.tenants[tenant][id] = newSource(tenant, id)
+}
+
+func newSource(tenant, id string) *source {
+	return &source{tenant: tenant, id: id, manifests: map[uint64]manifestRec{},
 		byDelivery: map[string]*imp{}, byCheck: map[string]*imp{}, active: map[string]*active{}}
+}
+
+// Expire ends an import as 60 days do.
+func (s *Server) Expire(id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if im := s.byID[id]; im != nil {
+		im.state, im.reason, im.parts = "failed", "expired", map[int]*part{}
+	}
 }
 
 // SetKnobs replaces every knob.
@@ -316,6 +340,9 @@ func (im *imp) info() ImportInfo {
 	inf := ImportInfo{ID: im.id, Tenant: im.src.tenant, Source: im.src.id, Dataset: im.c.Dataset, Scope: slices.Clone(im.c.Scope),
 		State: im.state, Reason: im.reason, Sequence: slices.Clone(im.c.Sequence), RowsPerPart: im.c.RowsPerPart,
 		PartsHeld: im.held(), ControlTotals: im.totals, Failures: slices.Clone(im.failures), ValidateOnly: im.c.ValidateOnly}
+	if im.c.SourceReadAt != nil {
+		inf.SourceReadAt = *im.c.SourceReadAt
+	}
 	for _, n := range inf.PartsHeld {
 		for _, d := range im.parts[n].digests {
 			inf.Digests = append(inf.Digests, hex.EncodeToString(d[:]))
@@ -497,6 +524,9 @@ func route(path string) (allow string, p []string) {
 	if !ok {
 		return "", nil
 	}
+	if rest == "sources" {
+		return http.MethodPost, []string{"sources"}
+	}
 	p = strings.Split(rest, "/")
 	for i, seg := range p {
 		var err error
@@ -537,11 +567,14 @@ func (s *Server) handle(r *http.Request, body []byte) answer {
 	if len(ts) != 1 || !tenantRE.MatchString(ts[0]) {
 		return errAnswer(400, "bad_data", "invalid X-Scope-OrgID")
 	}
+	if len(p) == 1 {
+		return s.register(ts[0], body)
+	}
 	tenant := s.tenants[ts[0]]
 	if p[0] == "sources" {
 		so := tenant[p[1]]
 		if so == nil {
-			return errAnswer(404, "not_found", "no such source")
+			return errAnswer(404, "not_found", "no source "+p[1])
 		}
 		if p[2] == "manifests" {
 			return s.manifest(so, p[3], body)
@@ -550,31 +583,19 @@ func (s *Server) handle(r *http.Request, body []byte) answer {
 	}
 	im := s.byID[p[1]]
 	if im == nil || tenant == nil || tenant[im.src.id] != im.src {
-		return errAnswer(404, "not_found", "no such import")
+		return errAnswer(404, "not_found", "no import "+p[1])
 	}
 	switch {
 	case len(p) == 4:
 		return s.part(im, p[3], r.Header.Values("X-Pulsus-Part-SHA256"), body)
 	case len(p) == 2:
-		if im.state != "receiving" && !final(im) {
-			s.advance(im)
-		}
+		s.advance(im)
 		return importAnswer(200, im)
 	case p[2] == "commit":
 		return s.commit(im)
 	default:
 		return s.replay(im)
 	}
-}
-
-func final(im *imp) bool {
-	switch im.state {
-	case "published", "superseded", "failed", "quarantined":
-		return true
-	case "validated":
-		return im.c.ValidateOnly
-	}
-	return false
 }
 
 // canonicalSHA is the SHA-256 of a JSON text's RFC 8785 form.
@@ -587,42 +608,93 @@ func canonicalSHA(raw []byte) (string, error) {
 	return hex.EncodeToString(h[:]), nil
 }
 
-func manifestElems(raw []byte) (int, error) {
+// fields reads an object whose members are all in known; the answer refuses any other.
+func fields(body []byte, known string) (map[string]json.RawMessage, *answer) {
+	members := map[string]json.RawMessage{}
+	if err := json.Unmarshal(body, &members); err != nil {
+		refusal := errAnswer(400, "bad_data", "the body is not a JSON object")
+		return nil, &refusal
+	}
+	for name := range members {
+		if !slices.Contains(strings.Fields(known), name) {
+			refusal := errAnswer(400, "bad_data", name+": unknown field")
+			return nil, &refusal
+		}
+	}
+	return members, nil
+}
+
+// register takes a source (api §11.1).
+func (s *Server) register(tenant string, body []byte) answer {
+	if _, refusal := fields(body, "source_id account_scope expected_coverage"); refusal != nil {
+		return *refusal
+	}
+	var sent struct {
+		ID       string   `json:"source_id"`
+		Accounts []string `json:"account_scope"`
+	}
+	sha, err := canonicalSHA(body)
+	if jerr := json.Unmarshal(body, &sent); err != nil || jerr != nil || sent.ID == "" || len(sent.Accounts) == 0 {
+		return errAnswer(400, "bad_data", "account_scope: must be a list of one or more non-empty texts, none twice")
+	}
+	if held := s.tenants[tenant][sent.ID]; held != nil {
+		if held.content != sha {
+			return errAnswer(409, "conflict", "IDEMPOTENCY_CONFLICT: source "+sent.ID+" is registered with other content")
+		}
+		return answer{status: 200, body: body}
+	}
+	if s.tenants[tenant] == nil {
+		s.tenants[tenant] = map[string]*source{}
+	}
+	so := newSource(tenant, sent.ID)
+	so.content, so.accounts = sha, sent.Accounts
+	s.tenants[tenant][sent.ID] = so
+	return answer{status: 201, body: body}
+}
+
+// manifestFields are the members of a manifest that PulsusDB takes (api §11.3).
+const manifestFields = "mapping_version focus_version datasets sequence_elements correction_style connector connector_version " +
+	"providers other_providers scope_keys time unsupplied resource_id conditions"
+
+func readManifest(raw []byte) (manifestRec, *answer) {
+	if _, refusal := fields(raw, manifestFields); refusal != nil {
+		return manifestRec{}, refusal
+	}
 	var m struct {
 		SequenceElements []string `json:"sequence_elements"`
+		ScopeKeys        []string `json:"scope_keys"`
 	}
-	if err := json.Unmarshal(raw, &m); err != nil {
-		return 0, err
+	sha, err := canonicalSHA(raw)
+	if jerr := json.Unmarshal(raw, &m); err != nil || jerr != nil {
+		refusal := errAnswer(400, "bad_data", "sequence_elements: must be a list of non-empty texts, none twice")
+		return manifestRec{}, &refusal
 	}
-	return len(m.SequenceElements), nil
+	bill := slices.Contains(m.ScopeKeys, "invoice_month") || slices.Contains(m.ScopeKeys, "BillingPeriodStart")
+	return manifestRec{sha: sha, elems: len(m.SequenceElements), byDay: bill && slices.Contains(m.ScopeKeys, "ChargePeriodStart")}, nil
 }
 
 func (s *Server) manifest(so *source, vs string, body []byte) answer {
 	v, err := strconv.ParseUint(vs, 10, 64)
 	if err != nil {
-		return errAnswer(400, "bad_data", "mapping version")
+		return errAnswer(400, "bad_data", "mapping_version: must be a whole number from 0 to 9007199254740991")
 	}
-	sha, err := canonicalSHA(body)
-	if err != nil {
-		return errAnswer(400, "bad_data", "manifest is not JSON")
+	m, refusal := readManifest(body)
+	if refusal != nil {
+		return *refusal
 	}
-	elems, err := manifestElems(body)
-	if err != nil {
-		return errAnswer(400, "bad_data", "manifest")
-	}
-	ok := map[string]uint64{"mapping_version": v}
+	ok := answer{status: 200, body: fmt.Appendf(nil, `{"mapping_version":%d}`, v)}
 	switch {
 	case !so.registered || v > so.newest:
-		so.manifests[v] = manifestRec{sha: sha, elems: elems, body: body}
+		so.manifests[v] = m
 		so.newest, so.registered = v, true
-		b, _ := json.Marshal(ok)
-		return answer{status: 201, body: b}
-	case v == so.newest && so.manifests[v].sha == sha:
-		b, _ := json.Marshal(ok)
-		return answer{status: 200, body: b}
-	default:
-		return errAnswer(409, "conflict", "manifest version refused")
+		ok.status = 201
+		return ok
+	case v < so.newest:
+		return errAnswer(409, "conflict", fmt.Sprintf("VERSION_CONFLICT: manifest %d is below the newest, %d", v, so.newest))
+	case so.manifests[v].sha != m.sha:
+		return errAnswer(409, "conflict", fmt.Sprintf("IDEMPOTENCY_CONFLICT: manifest %d is registered with other content", v))
 	}
+	return ok
 }
 
 // cmpSeq compares element by element, the first unequal element deciding; of
@@ -665,53 +737,75 @@ func (so *source) gate(im *imp) string {
 	return ""
 }
 
+// createFields are the members of a create that PulsusDB takes (api §11.4).
+const createFields = "delivery_id dataset scope source_read_at correction_style sequence mapping_version focus_version format " +
+	"rows_per_part row_count part_count content_hash control_totals validate_only manifest"
+
+// maxRowsPerPart is the most lines that a part may be declared with.
+const maxRowsPerPart = 1_000_000
+
+// refused is what a create breaks of the rules that its manifest and its own counts set; "" for nothing.
+func (c *createReq) refused(m manifestRec) string {
+	switch {
+	case c.RowsPerPart < 1 || c.RowsPerPart > maxRowsPerPart:
+		return "rows_per_part: must be a whole number from 1 to 1000000"
+	case c.PartCount != (c.RowCount+c.RowsPerPart-1)/c.RowsPerPart:
+		return "part_count: must be row_count / rows_per_part, rounded up"
+	case len(c.Sequence) != m.elems:
+		return "sequence: must have as many numbers as the manifest's sequence_elements"
+	case m.byDay && c.SourceReadAt == nil:
+		return "source_read_at: must be given for a source that is sent by day"
+	case !m.byDay && c.SourceReadAt != nil:
+		return "source_read_at: is for a source that is sent by day"
+	}
+	return ""
+}
+
 func (s *Server) create(so *source, body []byte) answer {
+	if _, refusal := fields(body, createFields); refusal != nil {
+		return *refusal
+	}
 	var c createReq
 	if err := json.Unmarshal(body, &c); err != nil || c.DeliveryID == "" || c.Dataset == "" || c.MappingVersion == nil || c.ContentHash == "" {
-		return errAnswer(400, "bad_data", "create")
-	}
-	im := &imp{src: so, c: c, state: "receiving", parts: map[int]*part{}}
-	if c.ValidateOnly {
-		msha, err := canonicalSHA(c.Manifest)
-		if err != nil {
-			return errAnswer(400, "bad_data", "manifest")
-		}
-		if im.elems, err = manifestElems(c.Manifest); err != nil {
-			return errAnswer(400, "bad_data", "manifest")
-		}
-		k, _ := json.Marshal([]any{c.Dataset, c.Scope, c.Sequence, msha, c.ContentHash})
-		if held := so.byCheck[string(k)]; held != nil {
-			return importAnswer(200, held)
-		}
-		if len(c.Sequence) != im.elems {
-			return errAnswer(400, "bad_data", "sequence length")
-		}
-		s.record(im)
-		so.byCheck[string(k)] = im
-		return importAnswer(201, im)
-	}
-	if held := so.byDelivery[c.DeliveryID]; held != nil {
-		if held.c.ContentHash == c.ContentHash {
-			return importAnswer(200, held)
-		}
-		return quarantineAnswer(so, &c, "sequence_conflict")
+		return errAnswer(400, "bad_data", "delivery_id: must be 1 to 256 printable ASCII characters")
 	}
 	m, ok := so.manifests[*c.MappingVersion]
-	if !ok {
-		return errAnswer(400, "bad_data", "mapping version not registered")
+	if c.ValidateOnly {
+		var refusal *answer
+		if m, refusal = readManifest(c.Manifest); refusal != nil {
+			return *refusal
+		}
+		ok = true
 	}
-	im.elems = m.elems
-	if len(c.Sequence) != m.elems {
-		return errAnswer(400, "bad_data", "sequence length")
+	if !ok {
+		return errAnswer(400, "bad_data", "mapping_version: must be a registered version of the source's manifest")
+	}
+	if text := c.refused(m); text != "" {
+		return errAnswer(400, "bad_data", text)
+	}
+	if m.byDay && so.accounts != nil && (len(c.Scope) == 0 || !slices.Contains(so.accounts, c.Scope[0])) {
+		return errAnswer(400, "bad_data", "scope[0]: must be one of the source's account_scope")
+	}
+	im := &imp{src: so, c: c, elems: m.elems, state: "receiving", parts: map[int]*part{}}
+	held, key := so.byDelivery, c.DeliveryID
+	if c.ValidateOnly {
+		raw, _ := json.Marshal([]any{c.Dataset, c.Scope, c.Sequence, m.sha, c.ContentHash})
+		held, key = so.byCheck, string(raw)
+	}
+	if old := held[key]; old != nil && old.reason != "expired" {
+		if old.c.ContentHash == c.ContentHash {
+			return importAnswer(200, old)
+		}
+		return importAnswer(409, &imp{src: so, c: c, state: "quarantined", reason: "sequence_conflict"}) // recorded nowhere: the held import stands
 	}
 	s.record(im)
-	so.byDelivery[c.DeliveryID] = im
+	held[key] = im
+	if c.ValidateOnly {
+		return importAnswer(201, im)
+	}
 	if reason := so.gate(im); reason != "" {
 		im.state, im.reason = "quarantined", reason
 		return importAnswer(409, im)
-	}
-	if c.SourceFailure != "" {
-		im.state, im.reason = "failed", c.SourceFailure
 	}
 	return importAnswer(201, im)
 }
@@ -721,38 +815,41 @@ func (s *Server) record(im *imp) {
 	s.byID[im.id] = im
 }
 
-// wireImport is an import answer: every field of plan §3 in every answer.
+// wireImport is an import answer: always these ten fields, in this order (api §11.7).
 type wireImport struct {
-	ImportID       string            `json:"import_id"`
+	ImportID       *string           `json:"import_id"`
 	State          string            `json:"state"`
 	RowsPerPart    uint64            `json:"rows_per_part"`
 	PartsHeld      []int             `json:"parts_held"`
 	Reason         *string           `json:"reason"`
-	ActiveSequence *json.RawMessage  `json:"active_sequence"`
+	ActiveSequence json.RawMessage   `json:"active_sequence"`
 	Failures       []Failure         `json:"failures"`
+	FailuresTotal  int               `json:"failures_total"`
 	ReplayEligible bool              `json:"replay_eligible"`
-	ControlTotals  map[string]Totals `json:"control_totals"` // null until step 3 has computed them
+	ControlTotals  map[string]Totals `json:"control_totals"`
 }
 
-func reasonOf(r string) *string {
-	if r == "" {
+func textOrNull(text string) *string {
+	if text == "" {
 		return nil
 	}
-	return &r
+	return &text
 }
 
-func activeSeq(so *source, dataset string, scope []string) *json.RawMessage {
-	raw := json.RawMessage("null")
-	if a := so.active[scopeKey(dataset, scope)]; a != nil {
-		raw, _ = json.Marshal(a.imp.c.Sequence)
+// activeSequence is the sequence of the bill that the import's scope has, shown in the three states that tell of it.
+func (im *imp) activeSequence() json.RawMessage {
+	a := im.src.active[scopeKey(im.c.Dataset, im.c.Scope)]
+	if a == nil || !slices.Contains([]string{"published", "superseded", "quarantined"}, im.state) {
+		return json.RawMessage("null")
 	}
-	return &raw
+	raw, _ := json.Marshal(a.imp.c.Sequence)
+	return raw
 }
 
 func importAnswer(status int, im *imp) answer {
-	w := wireImport{ImportID: im.id, State: im.state, RowsPerPart: im.c.RowsPerPart, PartsHeld: im.held(), Reason: reasonOf(im.reason),
-		ActiveSequence: activeSeq(im.src, im.c.Dataset, im.c.Scope), Failures: im.failures,
-		ReplayEligible: im.replayEligible && im.state == "failed", ControlTotals: im.totals}
+	w := wireImport{ImportID: textOrNull(im.id), State: im.state, RowsPerPart: im.c.RowsPerPart, PartsHeld: im.held(), Reason: textOrNull(im.reason),
+		ActiveSequence: im.activeSequence(), Failures: im.failures, FailuresTotal: len(im.failures),
+		ReplayEligible: im.state == "failed" && im.reason == "load", ControlTotals: im.totals}
 	if w.Failures == nil {
 		w.Failures = []Failure{} // the one place an empty collection is encoded
 	}
@@ -760,16 +857,15 @@ func importAnswer(status int, im *imp) answer {
 	return answer{status: status, body: b}
 }
 
-func quarantineAnswer(so *source, c *createReq, reason string) answer {
-	return importAnswer(409, &imp{src: so, c: *c, state: "quarantined", reason: reason}) // recorded nowhere: the held import stands
-}
-
 var hexRE = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 func (s *Server) part(im *imp, ns string, hdr []string, body []byte) answer {
 	n, err := strconv.Atoi(ns)
-	if err != nil || n < 1 || n > im.c.PartCount || len(hdr) != 1 || !hexRE.MatchString(hdr[0]) {
-		return errAnswer(400, "bad_data", "part number or X-Pulsus-Part-SHA256")
+	if len(hdr) != 1 || !hexRE.MatchString(hdr[0]) {
+		return errAnswer(400, "bad_data", "X-Pulsus-Part-SHA256: must be 64 lowercase hex digits")
+	}
+	if err != nil || n < 1 || n > im.partCount() {
+		return errAnswer(400, "bad_data", fmt.Sprintf("part: must be 1 to %d", im.c.PartCount))
 	}
 	if s.knobs.Corrupt == n && len(body) > 0 {
 		s.knobs.Corrupt = 0
@@ -778,21 +874,26 @@ func (s *Server) part(im *imp, ns string, hdr []string, body []byte) answer {
 	}
 	h := sha256.Sum256(body)
 	if hex.EncodeToString(h[:]) != hdr[0] {
-		return errAnswer(400, "bad_data", "part body does not match X-Pulsus-Part-SHA256")
+		return errAnswer(400, "bad_data", "X-Pulsus-Part-SHA256: the body's SHA-256 is "+hex.EncodeToString(h[:]))
 	}
 	ok := answer{status: 200, body: []byte(`{"part":` + ns + `}`)}
 	if held := im.parts[n]; held != nil {
 		if held.sha == hdr[0] {
 			return ok
 		}
-		return errAnswer(409, "conflict", "part held with another hash")
+		return errAnswer(409, "conflict", "IDEMPOTENCY_CONFLICT: part "+ns+" is held with another SHA-256")
 	}
 	if im.state != "receiving" {
-		return errAnswer(409, "conflict", "import is not receiving")
+		return errAnswer(409, "conflict", "VERSION_CONFLICT: import "+im.id+" is "+im.state)
 	}
 	p := &part{sha: hdr[0], sums: map[string][2]*big.Int{}}
-	p.digests, err = partDigests(body, p.sums)
-	p.bad = err != nil
+	first := uint64(n-1)*im.c.RowsPerPart + 1 //nolint:gosec // n is 1 to part_count
+	p.digests, p.faults, err = partDigests(body, n, first, p.sums)
+	if err != nil {
+		p.faults = []Failure{{Part: &n, Check: "format"}}
+	} else if lines := uint64(len(p.digests)); lines != min(im.c.RowsPerPart, im.c.RowCount+1-first) {
+		p.faults = append(p.faults, Failure{Part: &n, Check: "row_count"})
+	}
 	im.parts[n] = p
 	for i, f := range s.knobs.Forget {
 		if f.Part == n {
@@ -806,90 +907,96 @@ func (s *Server) part(im *imp, ns string, hdr []string, body []byte) answer {
 	return ok
 }
 
+func (im *imp) partCount() int { return int(im.c.PartCount) } //nolint:gosec // refused holds it to the rows
+
 func (s *Server) commit(im *imp) answer {
+	if im.state == "quarantined" || im.reason == "expired" {
+		return errAnswer(409, "conflict", "VERSION_CONFLICT: import "+im.id+" is "+im.state)
+	}
 	if im.state != "receiving" {
-		return answer{status: 202, body: []byte(`{}`)}
+		return importAnswer(202, im)
 	}
 	var missing []int
-	for n := 1; n <= im.c.PartCount; n++ {
+	for n := 1; n <= im.partCount(); n++ {
 		if im.parts[n] == nil {
 			missing = append(missing, n)
 		}
 	}
 	if len(missing) > 0 {
-		b, _ := json.Marshal(map[string]any{"status": "error", "errorType": "conflict", "error": "parts missing", "missing_parts": missing})
+		b, _ := json.Marshal(map[string]any{"status": "error", "errorType": "conflict", "missing_parts": missing,
+			"error": fmt.Sprintf("%d of %d parts are missing", len(missing), im.c.PartCount)})
 		return answer{status: 409, body: b}
 	}
-	im.state = "staged"
-	s.advance(im)
-	return answer{status: 202, body: []byte(`{}`)}
+	im.state = "committed"
+	return s.accepted(im)
 }
 
 func (s *Server) replay(im *imp) answer {
-	if im.state != "failed" || !im.replayEligible {
-		return errAnswer(409, "conflict", "not replay-eligible")
+	if !im.loadFailed {
+		return errAnswer(409, "conflict", "VERSION_CONFLICT: import "+im.id+" is "+im.state+"; only a failed load can be replayed")
 	}
-	im.state, im.reason, im.replayEligible = "loading", "", false
-	s.advance(im)
-	return answer{status: 202, body: []byte(`{}`)}
+	if im.state == "failed" {
+		im.state, im.reason = "validated", ""
+		im.loadBegan = s.now()
+	}
+	return s.accepted(im)
 }
 
-// advance runs the import from its state to an end state or the held one.
+// accepted answers with the import as it stands; what follows goes on beside the request.
+func (s *Server) accepted(im *imp) answer {
+	a := importAnswer(202, im)
+	s.advance(im)
+	return a
+}
+
+func (s *Server) now() time.Time {
+	if s.Now == nil {
+		return time.Now()
+	}
+	return s.Now()
+}
+
+// advance runs a committed import from its state to an end state or the held one.
 func (s *Server) advance(im *imp) {
 	hold := s.knobs.HoldAt
 	if s.knobs.Release != nil && s.knobs.Release() {
 		hold = ""
 	}
-	for {
-		switch im.state {
-		case "staged":
-			if hold == "staged" {
-				return
-			}
-			s.step3(im)
-		case "validated":
-			if im.c.ValidateOnly || hold == "validated" {
-				return
-			}
-			im.state = "loading"
-		case "loading":
-			if s.knobs.LoadFailures > 0 {
-				s.knobs.LoadFailures--
-				im.state, im.reason, im.replayEligible = "failed", "load", true
-				return
-			}
-			im.state = "loaded"
-		case "loaded":
-			if hold == "loaded" {
-				return
-			}
-			im.state = "ready"
-		case "ready":
-			if hold == "ready" {
-				return
-			}
-			s.publish(im)
-		default:
+	if im.state == "committed" && hold != "committed" {
+		s.check(im)
+		im.loadBegan = s.now()
+	}
+	if im.state != "validated" || im.c.ValidateOnly || hold == "validated" {
+		return
+	}
+	failed := s.knobs.LoadFailures > 0
+	if failed {
+		s.knobs.LoadFailures--
+	} else if s.knobs.LoadStuck {
+		if s.now().Sub(im.loadBegan) < LoadFor {
 			return
 		}
+		failed = true
 	}
+	if failed {
+		im.state, im.reason, im.loadFailed = "failed", "load", true
+		return
+	}
+	s.publish(im)
 }
 
-// step3 checks the content hash from the digests kept at receipt, the row count and the control totals.
-func (s *Server) step3(im *imp) {
+// check gives the verdict on the faults of the parts or, without any, on the
+// content hash, from the digests kept at receipt, and the control totals.
+func (s *Server) check(im *imp) {
 	outer := sha256.New()
-	var rows uint64
 	sums := map[string][2]*big.Int{}
-	var fails []Failure
-	for n := 1; n <= im.c.PartCount; n++ {
+	var faults []Failure
+	for n := 1; n <= im.partCount(); n++ {
 		p := im.parts[n]
-		if p.bad {
-			fails = append(fails, Failure{Check: "format"})
-		}
+		faults = append(faults, p.faults...)
 		for _, d := range p.digests {
 			outer.Write(d[:])
 		}
-		rows += uint64(len(p.digests))
 		for k, v := range p.sums {
 			t := sums[k]
 			if t[0] == nil {
@@ -900,38 +1007,47 @@ func (s *Server) step3(im *imp) {
 			sums[k] = t
 		}
 	}
-	totals := map[string]Totals{}
-	for k, v := range sums {
-		totals[k] = Totals{Billed: fmt12(v[0]), Effective: fmt12(v[1])}
-	}
-	if hex.EncodeToString(outer.Sum(nil)) != im.c.ContentHash {
-		fails = append(fails, Failure{Check: "content_hash"})
-	}
-	if rows != im.c.RowCount {
-		fails = append(fails, Failure{Check: "row_count"})
-	}
-	if !sameTotals(totals, im.c.ControlTotals) {
-		fails = append(fails, Failure{Check: "control_totals"})
-	}
-	fails = append(fails, s.knobs.Failures...)
-	im.totals = totals
-	if len(fails) > 0 {
-		im.state, im.failures = "failed", fails
-		return
+	faults = append(faults, s.knobs.Failures...)
+	if len(faults) == 0 {
+		im.totals = map[string]Totals{}
+		for k, v := range sums {
+			im.totals[k] = Totals{Billed: fmt12(v[0]), Effective: fmt12(v[1])}
+		}
+		if hex.EncodeToString(outer.Sum(nil)) != im.c.ContentHash {
+			faults = append(faults, Failure{Check: "content_hash"})
+		}
+		faults = append(faults, totalFaults(im.totals, im.c.ControlTotals)...)
 	}
 	im.state = "validated"
+	if len(faults) > 0 {
+		im.state, im.reason, im.failures = "failed", "checks", faults
+	}
 }
 
-func sameTotals(a, b map[string]Totals) bool {
-	if len(a) != len(b) {
-		return false
+// totalFaults names the sums of delivered and declared that differ.
+func totalFaults(delivered, declared map[string]Totals) []Failure {
+	currencies := map[string]bool{}
+	for currency := range delivered {
+		currencies[currency] = true
 	}
-	for k, v := range a {
-		if w, ok := b[k]; !ok || w != v {
-			return false
+	for currency := range declared {
+		currencies[currency] = true
+	}
+	differ := map[string]bool{}
+	for currency := range currencies {
+		sum, sumHeld := delivered[currency]
+		want, wantHeld := declared[currency]
+		both := sumHeld && wantHeld
+		differ["BilledCost"] = differ["BilledCost"] || !both || sum.Billed != want.Billed
+		differ["EffectiveCost"] = differ["EffectiveCost"] || !both || sum.Effective != want.Effective
+	}
+	var out []Failure
+	for _, column := range []string{"BilledCost", "EffectiveCost"} {
+		if differ[column] {
+			out = append(out, Failure{Column: column, Check: "control_totals"})
 		}
 	}
-	return true
+	return out
 }
 
 // publish is the fenced compare-and-set: the version fence and the sequence rule again.

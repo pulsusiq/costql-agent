@@ -97,7 +97,7 @@ func (f *fixture) run(ctx context.Context, e env, args []string) result {
 	if e.stdout == nil {
 		e.stdout, e.stderr = &out, &errb
 	}
-	code := run(ctx, args, e)
+	code := execute(ctx, args, e)
 	return result{code: code, stdout: out.String(), stderr: errb.String(), requests: f.st.Log()[before:]}
 }
 
@@ -128,7 +128,7 @@ func TestExitCodes(t *testing.T) {
 		{"published", pulsustest.Knobs{}, nil, 0, "published"},
 		{"unchanged", pulsustest.Knobs{}, nil, 0, "unchanged"},
 		{"validated", pulsustest.Knobs{}, []string{"--validate-only"}, 0, "validated"},
-		{"failed", pulsustest.Knobs{Failures: []pulsustest.Failure{{RowOrdinal: 1, Column: "BilledCost", Check: "non_null"}}}, nil, 1, "failed"},
+		{"failed", pulsustest.Knobs{Failures: []pulsustest.Failure{{RowOrdinal: 1, Column: "BilledCost", Check: "not_null"}}}, nil, 1, "failed"},
 		{"retryable", pulsustest.Knobs{Inject: []pulsustest.Inject{{Match: pulsustest.Match{Method: "POST"}, Status: 503}}}, nil, 2, "retryable"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -172,6 +172,25 @@ func cells(t *testing.T, path string) []string {
 		}
 	}
 	return out
+}
+
+// TestSourceReadAt: the time goes into the create, to the second, and a validation registers no manifest.
+func TestSourceReadAt(t *testing.T) {
+	f := newFixture(t)
+	var creates []string
+	f.st.SetKnobs(pulsustest.Knobs{After: func(q pulsustest.Request) {
+		if strings.HasSuffix(q.Path, "/imports") {
+			creates = append(creates, string(q.Body))
+		}
+	}})
+	f.push("--source-read-at", "2027-01-02T12:35:10.9+01:00", push5)
+	f.push("--sequence", "1,1794758400000000,4300", push5)
+	if len(creates) != 2 || !strings.Contains(creates[0], `"source_read_at":"2027-01-02T11:35:10Z"`) || strings.Contains(creates[1], "source_read_at") {
+		t.Errorf("creates %v", creates)
+	}
+	if r := f.push("--validate-only", push5); r.code != 0 || strings.Contains(strings.Join(r.requests, "\n"), "/manifests/") {
+		t.Errorf("exit %d, requests %v", r.code, r.requests)
+	}
 }
 
 func TestOutputAndLogs(t *testing.T) {
@@ -263,6 +282,7 @@ func TestFlags(t *testing.T) {
 		{"a negative --sequence element", append(set(base, "--sequence", "1,-1,4200"), push5)},
 		{"no subcommand", []string{}},
 		{"another subcommand", []string{"pull"}},
+		{"--source-read-at not a time", append(append(slices.Clone(base), "--source-read-at", "yesterday"), push5)},
 		{"the configuration absent", append(set(base, "--config", filepath.Join(f.dir, "absent.yaml")), push5)},
 		{"the configuration unreadable after open", append(set(base, "--config", dir("cfgdir")), push5)},
 		{"the configuration not YAML", append(set(base, "--config", cfg("pulsusdb: [")), push5)},
@@ -485,7 +505,7 @@ func TestSameDeliveryTwice(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		var out, errb bytes.Buffer
-		a.code = run(context.Background(), f.args(push5), f.env(&out, &errb))
+		a.code = execute(context.Background(), f.args(push5), f.env(&out, &errb))
 		a.stdout = out.String()
 		close(done)
 	}()

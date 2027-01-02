@@ -10,16 +10,19 @@ const (
 	Published Kind = "published"
 	Unchanged Kind = "unchanged"
 	Validated Kind = "validated"
+	Older     Kind = "older" // a later reading of the scope is published
 	Failed    Kind = "failed"
+	Refused   Kind = "refused" // asking again changes nothing
 	Retryable Kind = "retryable"
 	Error     Kind = "error"
 )
 
-// Failure is one failing row, column and check of PulsusDB's import checks.
+// Failure is one fault of PulsusDB's import checks; Part is null when it is the delivery's.
 type Failure struct {
-	RowOrdinal uint64 `json:"row_ordinal"`
-	Column     string `json:"column"`
-	Check      string `json:"check"`
+	Part       *uint64 `json:"part"`
+	RowOrdinal uint64  `json:"row_ordinal"`
+	Column     string  `json:"column"`
+	Check      string  `json:"check"`
 }
 
 // Totals are one currency's control totals on the wire.
@@ -37,6 +40,7 @@ type Outcome struct {
 	ImportID       string
 	State          string
 	Reason         string
+	Names          string // the names that the text of a refusal begins with
 	ActiveSequence []uint64
 	Failures       []Failure
 	FailuresTotal  int
@@ -48,7 +52,7 @@ func (o Outcome) ExitCode() int {
 	switch o.Kind {
 	case Published, Unchanged, Validated:
 		return 0
-	case Failed:
+	case Failed, Older, Refused:
 		return 1
 	case Retryable:
 		return 2
@@ -80,6 +84,15 @@ type failedLine struct {
 	ActiveSequence []uint64  `json:"active_sequence"` // null: the scope has no publication
 	Failures       []Failure `json:"failures"`
 	FailuresTotal  int       `json:"failures_total"`
+}
+
+type refusedLine struct {
+	Outcome        Kind     `json:"outcome"`
+	ImportID       *string  `json:"import_id"`
+	State          *string  `json:"state"`
+	Reason         *string  `json:"reason"`
+	Names          *string  `json:"names"`
+	ActiveSequence []uint64 `json:"active_sequence"`
 }
 
 type retryableLine struct {
@@ -124,6 +137,8 @@ func (o Outcome) Line() []byte {
 		v = validatedLine{o.Kind, o.ImportID, o.State, emptyMap(o.ControlTotals)}
 	case Failed:
 		v = failedLine{o.Kind, orNull(o.ImportID), orNull(o.State), orNull(o.Reason), o.ActiveSequence, emptyList(o.Failures), o.FailuresTotal}
+	case Older, Refused:
+		v = refusedLine{o.Kind, orNull(o.ImportID), orNull(o.State), orNull(o.Reason), orNull(o.Names), o.ActiveSequence}
 	case Retryable:
 		v = retryableLine{o.Kind, o.ImportID}
 	default:

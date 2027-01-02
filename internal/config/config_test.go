@@ -77,12 +77,16 @@ sources:
 	if err := c.CheckRun(); err == nil || !strings.Contains(err.Error(), "listen") {
 		t.Errorf("run without listen: %v", err)
 	}
+	if c, err := load(t, "pulsusdb: {url: https://u, tenant: t}\nmax_rows_per_part: 1000000\n"); err != nil || c.MaxRowsPerPart != 1_000_000 {
+		t.Errorf("1,000,000 rows a part: %v", err)
+	}
 	for _, c := range []struct{ name, body string }{
 		{"no url", "pulsusdb: {tenant: t}\n"},
 		{"no tenant", "pulsusdb: {url: https://u}\n"},
 		{"a source without id", "pulsusdb: {url: https://u, tenant: t}\nsources: [{provider: gcp}]\n"},
 		{"a source without provider", "pulsusdb: {url: https://u, tenant: t}\nsources: [{id: s}]\n"},
 		{"max_rows_per_part 0", "pulsusdb: {url: https://u, tenant: t}\nmax_rows_per_part: 0\n"},
+		{"max_rows_per_part over what PulsusDB takes", "pulsusdb: {url: https://u, tenant: t}\nmax_rows_per_part: 1000001\n"},
 		{"an unknown key", "pulsusdb: {url: https://u, tenant: t}\nspool: x\n"},
 		{"an unknown nested key", "pulsusdb: {url: https://u, tenant: t, token: x}\n"},
 		{"a url of only a port", "pulsusdb: {url: \"http://:9000\", tenant: t}\n"},

@@ -4,6 +4,7 @@ package provider
 import (
 	"context"
 	"log/slog"
+	"strings"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -13,49 +14,100 @@ import (
 	"github.com/pulsusiq/costql-agent/internal/manifest"
 )
 
-// ScopeKey names one delivery scope, as the provider's manifest declares its keys.
-type ScopeKey struct{ Parts []string } // gcp: billing account, invoice month YYYYMM, usage day YYYY-MM-DD
+// ScopeKey names one delivery scope, as the provider's manifest declares its
+// keys. Which of them is what, the provider alone knows.
+type ScopeKey struct{ Parts []string }
+
+// String is the scope as one text.
+func (k ScopeKey) String() string { return strings.Join(k.Parts, "|") }
 
 // Sequence is compared element by element; PulsusDB keeps the active one per scope.
 type Sequence []uint64
 
 // Totals is a sum per currency.
-type Totals map[string]dec.D // currency -> sum
+type Totals map[string]dec.D
 
-// ScopeSummary is one scope with its row count and latest export.
-type ScopeSummary struct {
-	Scope        ScopeKey
-	Rows         uint64
-	LatestExport time.Time
-}
-
-// Change is one scope with rows exported after the watermark.
+// Change is one scope with lines exported after the watermark.
 type Change struct {
 	Scope        ScopeKey
-	LatestExport time.Time // newest export time of the scope's new rows
+	Day          string // the usage day, YYYY-MM-DD, UTC
+	Bill         string // the bill that the scope is on
+	LatestExport int64  // microseconds
+	After        int64  // new means exported after this; microseconds
+	NewLines     uint64 // how many are new; a read that gives fewer has lost some
 }
 
-// Delivery is one scope's rows.
-type Delivery struct {
-	Dataset  focus.Dataset // CostAndUsage; SkuPrice and the other FOCUS datasets have their own column lists in focus
-	Scope    ScopeKey
-	Sequence Sequence
-	Rows     func(yield func(focus.Row) error) error // every row of the scope, in canonical order
-	Source   Totals                                  // Cost and Usage: per currency, the cash of the source rows read (cost plus every credit); empty otherwise
+// Found is what a run starts from.
+type Found struct {
+	Changes []Change  // in any order
+	ReadAt  time.Time // up to when the export was read
+	Until   int64     // the latest export time found; Read takes nothing later
 }
+
+// Delivery is one scope's rows. Next gives them in their fixed order and then
+// io.EOF; only then is End known. A row is valid until the next call.
+type Delivery struct {
+	Dataset focus.Dataset
+	Scope   ScopeKey
+	Next    func() (focus.Row, error)
+	End     func() End
+}
+
+// End is what is known of a delivery once its rows are read.
+type End struct {
+	Sequence Sequence
+	Source   Totals // per currency, what the export's own lines add up to, summed apart from the conversion
+}
+
+// Start is the configured start and the export it reads.
+type Start struct{ Day, Export string }
+
+// Report is what a check found.
+type Report struct {
+	FirstDay     string // of the first line on its own month's bill; empty without one
+	Lines        uint64
+	StartDay     string
+	NewestExport int64 // microseconds; 0 without a line
+	ReadBytes    int64 // what one run's statements would read
+	Warnings     []string
+}
+
+// NoLine is what a check warns of, and a run logs, when nothing has been exported yet.
+const NoLine = "the export has no line"
+
+// Kind is how a source ends when its export cannot be read.
+type Kind string
+
+// The kinds of Error.
+const (
+	Refused   Kind = "refused"   // asking again changes nothing
+	Retryable Kind = "retryable" // the next run tries again
+	Failed    Kind = "error"     // the configuration and the export do not go together
+)
+
+// Error says why a provider could not read its export.
+type Error struct {
+	Kind   Kind
+	Text   string // the agent's own, fit for a log
+	Detail string // the cloud's, which can repeat a value: filled by Check alone
+}
+
+func (e *Error) Error() string { return e.Text }
 
 // Provider is one cloud provider's reading of its billing export.
 type Provider interface {
-	Manifest() manifest.Manifest                                       // the capability manifest of v1.21 part 1 §7, for this mapping version
-	Probe(ctx context.Context) error                                   // identity and read permission, without reading rows
-	Check(ctx context.Context) error                                   // one bounded read through the provider's full read path (§5.8 check)
-	Preview(ctx context.Context, month string) ([]ScopeSummary, error) // scopes of a month with row counts and latest export (§5.8 preview)
-	Lookup(ctx context.Context, scope ScopeKey) (Change, error)        // one scope's latest export, for Read (§5.8 validate)
-	// Changed lists the scopes with rows exported after since; nil since is the first run,
-	// and the provider starts from its own configured start.
-	Changed(ctx context.Context, since *time.Time) ([]Change, time.Time, error)
-	// Read delivers every changed scope whole; the provider batches its own statements.
-	Read(ctx context.Context, changes []Change, emit func(Delivery) error) error
+	Manifest() manifest.Manifest
+	Columns() []focus.Column   // of every row, in byte order of name
+	Start() Start              // the configured start and the export it reads
+	Bills(day string) []Change // the scopes that run on a UTC day, oldest bill first, without lines
+	EmptySequence() Sequence   // of a day without lines
+	Sends(change Change) bool  // false: it lies before the start
+	Changed(ctx context.Context, runStart time.Time, since *int64) (Found, error)
+	Newest(ctx context.Context) (int64, error) // the newest export time of any line, on whatever bill; microseconds, 0 without a line
+	// Read gives the changes' lines up to until, in the order given; the same arguments give the same rows.
+	Read(ctx context.Context, changes []Change, until int64, emit func(Delivery) error) error
+	EffectiveIsBilled() bool // false: the export spreads purchases over months, and V2 is not checked
+	Check(ctx context.Context) (Report, error)
 }
 
 // Factory makes a provider from its configuration block.

@@ -19,7 +19,7 @@ import (
 const (
 	DefaultStateFile      = "state/agent.json"
 	DefaultSpoolDir       = "spool"
-	DefaultMaxRowsPerPart = 1_000_000
+	DefaultMaxRowsPerPart = 1_000_000 // also the most that PulsusDB takes
 	DefaultInterval       = 6 * time.Hour
 )
 
@@ -91,8 +91,8 @@ func Load(path string) (*Config, error) {
 	if _, err := push.ParseDestination(c.PulsusDB.URL); err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
-	if c.MaxRowsPerPart == 0 {
-		return nil, fmt.Errorf("%s: max_rows_per_part must be at least 1", path)
+	if c.MaxRowsPerPart == 0 || c.MaxRowsPerPart > DefaultMaxRowsPerPart {
+		return nil, fmt.Errorf("%s: max_rows_per_part must be 1 to %d", path, DefaultMaxRowsPerPart)
 	}
 	for i, s := range f.Sources {
 		if s.ID == "" || s.Provider == "" {
@@ -117,7 +117,7 @@ func or[T any](p *T, def T) T {
 	return *p
 }
 
-// CheckRun checks what the run command needs beyond Load.
+// CheckRun checks what the run command needs beyond Load when it goes on, without --once.
 func (c *Config) CheckRun() error {
 	if c.Listen == "" {
 		return errors.New("listen is required by run")

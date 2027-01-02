@@ -1,0 +1,21 @@
+{
+ "case": "Labels and tags",
+ "like": "G01",
+ "lines": [
+  {
+   "project_labels": "[{\"key\":\"env\",\"value\":\"prod\"},{\"key\":\"team\",\"value\":\"platform\"}]",
+   "labels": "[{\"key\":\"team\",\"value\":\"pay\"}]",
+   "system_labels": "[]",
+   "tags": "[{\"namespace\":\"123456789\",\"key\":\"env\",\"value\":\"prod\",\"inherited\":false}]"
+  }
+ ],
+ "rows": [
+  {
+   "x_ProjectLabels": "[{\"key\":\"env\",\"value\":\"prod\"},{\"key\":\"team\",\"value\":\"platform\"}]",
+   "x_Labels": "[{\"key\":\"team\",\"value\":\"pay\"}]",
+   "x_SystemLabels": "[]",
+   "x_Tags": "[{\"namespace\":\"123456789\",\"key\":\"env\",\"value\":\"prod\",\"inherited\":false}]",
+   "Tags": "{\"123456789/env\":\"prod\",\"env\":\"prod\",\"team\":\"pay\"}"
+  }
+ ]
+}

@@ -1,0 +1,93 @@
+{
+ "case": "Services and their categories",
+ "like": "G01",
+ "lines": [
+  {
+   "row_key": "key-1",
+   "service_description": "Memorystore for Redis"
+  },
+  {
+   "row_key": "key-2",
+   "service_description": "Cloud Run functions"
+  },
+  {
+   "row_key": "key-3",
+   "service_description": "Cloud Deploy"
+  },
+  {
+   "row_key": "key-4",
+   "service_description": "Cloud Tasks"
+  },
+  {
+   "row_key": "key-5",
+   "service_description": "Managed Microsoft AD"
+  },
+  {
+   "row_key": "key-6",
+   "service_description": "Cloud Data Fusion"
+  },
+  {
+   "row_key": "key-7",
+   "service_description": "App Engine",
+   "sku_description": "Cloud Firestore Read Ops"
+  },
+  {
+   "row_key": "key-8",
+   "service_description": "App Engine",
+   "sku_description": "Frontend Instances"
+  },
+  {
+   "row_key": "key-9",
+   "service_description": "Bare Metal Solution"
+  }
+ ],
+ "rows": [
+  {
+   "x_SourceRowId": "key-1:0",
+   "ServiceName": "Memorystore for Redis",
+   "ServiceCategory": "Databases"
+  },
+  {
+   "x_SourceRowId": "key-2:0",
+   "ServiceName": "Cloud Run functions",
+   "ServiceCategory": "Compute"
+  },
+  {
+   "x_SourceRowId": "key-3:0",
+   "ServiceName": "Cloud Deploy",
+   "ServiceCategory": "Developer Tools"
+  },
+  {
+   "x_SourceRowId": "key-4:0",
+   "ServiceName": "Cloud Tasks",
+   "ServiceCategory": "Integration"
+  },
+  {
+   "x_SourceRowId": "key-5:0",
+   "ServiceName": "Managed Microsoft AD",
+   "ServiceCategory": "Identity"
+  },
+  {
+   "x_SourceRowId": "key-6:0",
+   "ServiceName": "Cloud Data Fusion",
+   "ServiceCategory": "Integration"
+  },
+  {
+   "x_SourceRowId": "key-7:0",
+   "ServiceName": "App Engine",
+   "ServiceCategory": "Databases",
+   "ChargeDescription": "Cloud Firestore Read Ops"
+  },
+  {
+   "x_SourceRowId": "key-8:0",
+   "ServiceName": "App Engine",
+   "ServiceCategory": "Compute",
+   "ChargeDescription": "Frontend Instances"
+  },
+  {
+   "x_SourceRowId": "key-9:0",
+   "ServiceName": "Bare Metal Solution",
+   "ServiceCategory": "Other"
+  }
+ ]
+}

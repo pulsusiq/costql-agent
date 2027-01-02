@@ -1,0 +1,36 @@
+{
+ "case": "A reservation that nothing uses, and one in use",
+ "like": "G01",
+ "lines": [
+  {
+   "cost": "0.04808",
+   "cost_at_list": "0.04808",
+   "cost_at_effective_price_default": "0.04808",
+   "system_labels": "[{\"key\":\"compute.googleapis.com/is_unused_reservation\",\"value\":\"true\"},{\"key\":\"compute.googleapis.com/reservation_name\",\"value\":\"R\"},{\"key\":\"compute.googleapis.com/reservation_project_id\",\"value\":\"P\"}]"
+  },
+  {
+   "row_key": "key-2",
+   "system_labels": "[{\"key\":\"compute.googleapis.com/reservation_name\",\"value\":\"R\"},{\"key\":\"compute.googleapis.com/reservation_project_id\",\"value\":\"P\"}]"
+  }
+ ],
+ "rows": [
+  {
+   "BilledCost": "0.048080000000",
+   "EffectiveCost": "0.048080000000",
+   "PricingCurrencyEffectiveCost": "0.048080000000",
+   "ListCost": "0.048080000000",
+   "ContractedCost": "0.048080000000",
+   "x_SystemLabels": "[{\"key\":\"compute.googleapis.com/is_unused_reservation\",\"value\":\"true\"},{\"key\":\"compute.googleapis.com/reservation_name\",\"value\":\"R\"},{\"key\":\"compute.googleapis.com/reservation_project_id\",\"value\":\"P\"}]",
+   "CapacityReservationId": "P/R",
+   "CapacityReservationStatus": "Unused",
+   "Tags": "{\"compute.googleapis.com/is_unused_reservation\":\"true\",\"compute.googleapis.com/reservation_name\":\"R\",\"compute.googleapis.com/reservation_project_id\":\"P\",\"goog-k8s-cluster-name\":\"shop\",\"team\":\"pay\"}"
+  },
+  {
+   "x_SourceRowId": "key-2:0",
+   "x_SystemLabels": "[{\"key\":\"compute.googleapis.com/reservation_name\",\"value\":\"R\"},{\"key\":\"compute.googleapis.com/reservation_project_id\",\"value\":\"P\"}]",
+   "CapacityReservationId": "P/R",
+   "CapacityReservationStatus": "Used",
+   "Tags": "{\"compute.googleapis.com/reservation_name\":\"R\",\"compute.googleapis.com/reservation_project_id\":\"P\",\"goog-k8s-cluster-name\":\"shop\",\"team\":\"pay\"}"
+  }
+ ]
+}

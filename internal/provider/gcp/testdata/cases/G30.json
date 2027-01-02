@@ -1,0 +1,98 @@
+{
+ "case": "Three tiers of a price",
+ "like": "G01",
+ "lines": [
+  {
+   "row_key": "key-1",
+   "cost": "0",
+   "cost_at_list": "0",
+   "cost_at_effective_price_default": "0",
+   "usage_amount": "20",
+   "usage_unit": "gibibyte",
+   "pricing_amount": "20",
+   "pricing_unit": "gibibyte",
+   "list_price": "0",
+   "effective_price_default": "0",
+   "tier_start_amount": "0"
+  },
+  {
+   "row_key": "key-2",
+   "cost": "800",
+   "cost_at_list": "800",
+   "cost_at_effective_price_default": "800",
+   "usage_amount": "80",
+   "usage_unit": "gibibyte",
+   "pricing_amount": "80",
+   "pricing_unit": "gibibyte",
+   "list_price": "10",
+   "effective_price_default": "10",
+   "tier_start_amount": "20"
+  },
+  {
+   "row_key": "key-3",
+   "cost": "250",
+   "cost_at_list": "250",
+   "cost_at_effective_price_default": "250",
+   "usage_amount": "50",
+   "usage_unit": "gibibyte",
+   "pricing_amount": "50",
+   "pricing_unit": "gibibyte",
+   "list_price": "5",
+   "effective_price_default": "5",
+   "tier_start_amount": "100"
+  }
+ ],
+ "rows": [
+  {
+   "x_SourceRowId": "key-1:0",
+   "BilledCost": "0.000000000000",
+   "EffectiveCost": "0.000000000000",
+   "PricingCurrencyEffectiveCost": "0.000000000000",
+   "ListCost": "0.000000000000",
+   "ContractedCost": "0.000000000000",
+   "ConsumedQuantity": "20.000000000000",
+   "ConsumedUnit": "gibibyte",
+   "PricingQuantity": "20.000000000000",
+   "PricingUnit": "gibibyte",
+   "ListUnitPrice": "0.000000000000",
+   "ContractedUnitPrice": "0.000000000000",
+   "PricingCurrencyListUnitPrice": "0.000000000000",
+   "PricingCurrencyContractedUnitPrice": "0.000000000000",
+   "SkuPriceId": "SKU-A:0"
+  },
+  {
+   "x_SourceRowId": "key-2:0",
+   "BilledCost": "800.000000000000",
+   "EffectiveCost": "800.000000000000",
+   "PricingCurrencyEffectiveCost": "800.000000000000",
+   "ListCost": "800.000000000000",
+   "ContractedCost": "800.000000000000",
+   "ConsumedQuantity": "80.000000000000",
+   "ConsumedUnit": "gibibyte",
+   "PricingQuantity": "80.000000000000",
+   "PricingUnit": "gibibyte",
+   "ListUnitPrice": "10.000000000000",
+   "ContractedUnitPrice": "10.000000000000",
+   "PricingCurrencyListUnitPrice": "10.000000000000",
+   "PricingCurrencyContractedUnitPrice": "10.000000000000",
+   "SkuPriceId": "SKU-A:20"
+  },
+  {
+   "x_SourceRowId": "key-3:0",
+   "BilledCost": "250.000000000000",
+   "EffectiveCost": "250.000000000000",
+   "PricingCurrencyEffectiveCost": "250.000000000000",
+   "ListCost": "250.000000000000",
+   "ContractedCost": "250.000000000000",
+   "ConsumedQuantity": "50.000000000000",
+   "ConsumedUnit": "gibibyte",
+   "PricingQuantity": "50.000000000000",
+   "PricingUnit": "gibibyte",
+   "ListUnitPrice": "5.000000000000",
+   "ContractedUnitPrice": "5.000000000000",
+   "PricingCurrencyListUnitPrice": "5.000000000000",
+   "PricingCurrencyContractedUnitPrice": "5.000000000000",
+   "SkuPriceId": "SKU-A:100"
+  }
+ ]
+}
