@@ -5,7 +5,6 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/pulsusiq/costql-agent/internal/focus"
 	"github.com/pulsusiq/costql-agent/internal/gcptest"
@@ -67,33 +66,26 @@ func TestEqualLines(t *testing.T) {
 }
 
 func TestBatches(t *testing.T) {
-	changes := func(days int, lines uint64) []provider.Change {
-		var out []provider.Change
-		for number := range days {
-			day := time.Date(2026, 11, 2, 0, 0, 0, 0, time.UTC).AddDate(0, 0, number)
-			out = append(out, provider.Change{Scope: provider.ScopeKey{Parts: []string{gcptest.Account, day.Format("200601"), day.Format(time.DateOnly)}},
-				Day: day.Format(time.DateOnly), LatestExport: day.UnixMicro(), NewLines: lines})
-		}
-		return out
+	f := newFixture(t, "2026-11-02")
+	f.export.Add(hours(40, 1)...)
+	if got := len(f.readAll()); got != 40 {
+		t.Errorf("%d deliveries", got)
 	}
-	for _, c := range []struct {
-		name    string
-		changes []provider.Change
-		want    []int
-	}{{"40 days", changes(40, 1), []int{31, 9}}, {"many lines", changes(3, 600_000), []int{2, 1}}} {
-		f := newFixture(t, "2026-11-02")
-		if err := f.google.Read(t.Context(), c.changes, 1, drain(&[]delivery{})); err != nil {
-			t.Fatal(err)
+	var sizes []int
+	for _, request := range f.export.Requests() {
+		if request.Statement == statements.Read {
+			sizes = append(sizes, len(request.Scopes))
 		}
-		var got []int
-		for _, request := range f.export.Requests() {
-			if request.Statement == statements.Read {
-				got = append(got, len(request.Scopes))
-			}
-		}
-		if !slices.Equal(got, c.want) {
-			t.Errorf("%s: batches of %v, want %v", c.name, got, c.want)
-		}
+	}
+	if !slices.Equal(sizes, []int{31, 9}) {
+		t.Errorf("40 days: batches of %v", sizes)
+	}
+	changes := byDay(f.found().Changes)[:3]
+	for i := range changes {
+		changes[i].NewLines = 600_000
+	}
+	if first, second := batch(changes), batch(changes[2:]); first != 2 || second != 1 {
+		t.Errorf("many lines: batches of %d and %d", first, second)
 	}
 }
 

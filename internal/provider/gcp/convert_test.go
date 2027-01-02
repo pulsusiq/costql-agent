@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"maps"
 	"os"
 	"path/filepath"
@@ -14,6 +15,7 @@ import (
 	"github.com/pulsusiq/costql-agent/internal/dec"
 	"github.com/pulsusiq/costql-agent/internal/focus"
 	"github.com/pulsusiq/costql-agent/internal/gcptest"
+	"github.com/pulsusiq/costql-agent/internal/provider"
 )
 
 // cells are columns of a line or of a row by name; nil is null.
@@ -87,7 +89,15 @@ func converted(t *testing.T, lines []cells) []cells {
 		return row, nil
 	}
 	var all []delivery
-	if err := cut(source, unknowns{}, drain(&all)); err != nil {
+	var changes []provider.Change
+	for _, line := range lines {
+		scope := scopeOf(record{placesOf([]string{"billing_account_id", "invoice_month", "usage_day"}), []*string{line["billing_account_id"], line["invoice_month"], line["usage_day"]}})
+		if len(changes) == 0 || changes[len(changes)-1].Scope.String() != scope.String() {
+			changes = append(changes, provider.Change{Scope: scope, Day: scope.Day()})
+		}
+	}
+	r := &reading{log: slog.New(slog.DiscardHandler), unknown: unknowns{}}
+	if err := r.cut(source, changes, drain(&all)); err != nil {
 		t.Fatal(err)
 	}
 	var out []cells

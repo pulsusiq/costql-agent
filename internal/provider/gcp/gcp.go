@@ -64,21 +64,26 @@ func (g *google) EffectiveIsBilled() bool { return true }
 // errOtherAccount: PulsusDB has one billing account for the source, and it cannot be changed.
 var errOtherAccount = &provider.Error{Kind: provider.Failed, Text: "the export has lines of another billing account than billing_account"}
 
-// changedParameters are those of changed.sql: without a watermark all since the
-// first instant of the oldest bill that runs on start_day.
-func (g *google) changedParameters(since *int64) []parameter {
-	oldest := billsOn(g.settings.StartDay)[0]
-	if since == nil {
-		begins, _ := bounds(oldest)
-		first := begins.UnixMicro()
-		since = &first
-	}
-	return []parameter{integerParameter("since", *since), textParameter("oldest_bill", oldest)}
+func (g *google) oldestBill() string { return billsOn(g.settings.StartDay)[0] }
+
+// beginning is what is asked for without a watermark: all since the first
+// instant of the oldest bill that runs on start_day.
+func (g *google) beginning() int64 {
+	begins, _ := bounds(g.oldestBill())
+	return begins.UnixMicro()
+}
+
+func (g *google) changedParameters(after int64) []parameter {
+	return []parameter{integerParameter("since", after), textParameter("oldest_bill", g.oldestBill())}
 }
 
 // Changed finds the days and bills with lines exported after since.
 func (g *google) Changed(ctx context.Context, runStart time.Time, since *int64) (provider.Found, error) {
-	rows, err := g.bigquery.run(ctx, statements.Changed, changedColumns, g.changedParameters(since))
+	after := g.beginning()
+	if since != nil {
+		after = *since
+	}
+	rows, err := g.bigquery.run(ctx, statements.Changed, changedColumns, g.changedParameters(after))
 	if err != nil {
 		return provider.Found{}, err
 	}
@@ -96,7 +101,7 @@ func (g *google) Changed(ctx context.Context, runStart time.Time, since *int64) 
 			return err
 		}
 		scope := scopeOf(row)
-		found.Changes = append(found.Changes, provider.Change{Scope: scope, Day: scope.Day(), LatestExport: latest, NewLines: uint64(lines)}) //nolint:gosec // a count
+		found.Changes = append(found.Changes, provider.Change{Scope: scope, Day: scope.Day(), LatestExport: latest, After: after, NewLines: uint64(lines)}) //nolint:gosec // a count
 		found.Until = max(found.Until, latest)
 		return nil
 	})
@@ -115,7 +120,7 @@ func (g *google) Check(ctx context.Context) (provider.Report, error) {
 	for _, statement := range []struct {
 		name       string
 		parameters []parameter
-	}{{statements.Changed, g.changedParameters(nil)}, {statements.Read, readParameters(first, now.UnixMicro())}} {
+	}{{statements.Changed, g.changedParameters(g.beginning())}, {statements.Read, readParameters(first, now.UnixMicro())}} {
 		read, err := g.bigquery.plan(ctx, statement.name, statement.parameters)
 		if err != nil {
 			return provider.Report{}, err

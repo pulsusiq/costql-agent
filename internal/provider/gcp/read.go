@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"log/slog"
 	"slices"
 	"time"
 
@@ -33,7 +34,8 @@ func batch(changes []provider.Change) int {
 }
 
 // readParameters are those of read.sql for some changes: the partitions from a
-// day before the first charge that they can have to the day of their last export.
+// day before the first charge that they can have to the day after their last
+// export: a line stamped before midnight can be loaded after it.
 func readParameters(changes []provider.Change, until int64) []parameter {
 	var scopes []string
 	var earliest time.Time
@@ -53,22 +55,22 @@ func readParameters(changes []provider.Change, until int64) []parameter {
 	return []parameter{
 		textsParameter("scopes", scopes),
 		timeParameter("low", earliest.Truncate(day).Add(-day)),
-		timeParameter("high", time.UnixMicro(latest).Truncate(day).Add(day)),
+		timeParameter("high", time.UnixMicro(latest).Truncate(day).Add(2*day)), // not included
 		integerParameter("until", until),
 	}
 }
 
 // Read gives the changes' lines as FOCUS rows, a delivery for each scope.
 func (g *google) Read(ctx context.Context, changes []provider.Change, until int64, emit func(provider.Delivery) error) error {
-	unknown := unknowns{}
-	defer unknown.log(g.bigquery.log)
+	r := &reading{log: g.bigquery.log, unknown: unknowns{}}
+	defer r.unknown.log(r.log)
 	for len(changes) > 0 {
 		size := batch(changes)
 		found, err := g.bigquery.run(ctx, statements.Read, lineColumns, readParameters(changes[:size], until))
 		if err != nil {
 			return err
 		}
-		if err := cut(found.next, unknown, emit); err != nil {
+		if err := r.cut(found.next, changes[:size], emit); err != nil {
 			return err
 		}
 		changes = changes[size:]
@@ -76,20 +78,34 @@ func (g *google) Read(ctx context.Context, changes []provider.Change, until int6
 	return nil
 }
 
-var errNotRead = errors.New("a delivery's rows were not read to their end")
+var (
+	errNotRead = errors.New("a delivery's rows were not read to their end")
+	errOrder   = errors.New("the lines are not in the order of the changes")
+	// errMissingLines: what was counted has to be there, whatever Google does between counting and reading.
+	errMissingLines = &provider.Error{Kind: provider.Failed, Text: "lines_missing"}
+)
 
-// cut makes a delivery of each run of lines of one scope.
-func cut(next func() ([]*string, error), unknown unknowns, emit func(provider.Delivery) error) error {
+// reading is what the batches of one Read have in common.
+type reading struct {
+	log     *slog.Logger
+	unknown unknowns
+}
+
+// cut makes a delivery for each change of its lines, which come in the changes' order.
+func (r *reading) cut(next func() ([]*string, error), changes []provider.Change, emit func(provider.Delivery) error) error {
 	ahead := &lookahead{next: next, places: placesOf(lineColumns)}
 	ahead.step()
-	for ahead.err == nil {
-		rows := &scopeRows{ahead: ahead, scope: scopeOf(ahead.line), unknown: unknown, source: provider.Totals{}, row: make(focus.Row, len(columns))}
-		if err := emit(provider.Delivery{Dataset: focus.CostAndUsage, Scope: rows.scope, Next: rows.next, End: rows.end}); err != nil {
+	for _, change := range changes {
+		rows := &scopeRows{reading: r, ahead: ahead, change: change, source: provider.Totals{}, row: make(focus.Row, len(columns))}
+		if err := emit(provider.Delivery{Dataset: focus.CostAndUsage, Scope: change.Scope, Next: rows.next, End: rows.end}); err != nil {
 			return err
 		}
 		if !rows.done {
 			return errNotRead
 		}
+	}
+	if ahead.err == nil {
+		return errOrder
 	}
 	if errors.Is(ahead.err, io.EOF) {
 		return nil
@@ -116,16 +132,17 @@ func (l *lookahead) step() {
 
 // scopeRows are the rows of one delivery.
 type scopeRows struct {
-	ahead   *lookahead
-	scope   provider.ScopeKey
-	unknown unknowns
-	row     focus.Row
-	done    bool
-	lines   uint64
-	latest  int64
-	key     string // of the line before
-	equal   uint64 // how many before this line have its key
-	source  provider.Totals
+	*reading
+	ahead    *lookahead
+	change   provider.Change
+	row      focus.Row
+	done     bool
+	lines    uint64
+	newLines uint64 // those that the change counted, or that came after it did
+	latest   int64
+	key      string // of the line before
+	equal    uint64 // how many before this line have its key
+	source   provider.Totals
 }
 
 // next is the next line's row. It stands until the call after it.
@@ -133,8 +150,8 @@ func (s *scopeRows) next() (focus.Row, error) {
 	if err := s.ahead.err; err != nil && !errors.Is(err, io.EOF) {
 		return nil, err
 	}
-	if s.done = s.done || s.ahead.err != nil || !slices.Equal(scopeOf(s.ahead.line).Parts, s.scope.Parts); s.done {
-		return nil, io.EOF
+	if s.done = s.done || s.ahead.err != nil || !slices.Equal(scopeOf(s.ahead.line).Parts, s.change.Scope.Parts); s.done {
+		return nil, s.whole()
 	}
 	line := s.ahead.line
 	s.ahead.step()
@@ -156,13 +173,26 @@ func (s *scopeRows) next() (focus.Row, error) {
 	}
 	charge.number = s.equal
 	s.latest = max(s.latest, charge.exported)
+	if charge.exported > s.change.After {
+		s.newLines++
+	}
 	for _, column := range charge.unknown {
-		s.unknown.add(column, s.scope, s.lines)
+		s.unknown.add(column, s.change.Scope, s.lines)
 	}
 	for i := range columns {
 		s.row[i] = columns[i].value(charge)
 	}
 	return s.row, nil
+}
+
+// whole is io.EOF if every new line that the discovery counted has been read.
+// More is no fault: a line can come between the two statements.
+func (s *scopeRows) whole() error {
+	if s.newLines >= s.change.NewLines {
+		return io.EOF
+	}
+	s.log.Error("lines missing", "day", s.change.Day, "bill", s.change.Scope.Bill(), "counted", s.change.NewLines, "read", s.newLines)
+	return errMissingLines
 }
 
 func (s *scopeRows) end() provider.End {
