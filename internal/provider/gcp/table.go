@@ -26,15 +26,16 @@ var services = func() []serviceRow {
 	rows := []serviceRow{{"App Engine", "Datastore", "Databases"}, {"App Engine", "Firestore", "Databases"}}
 	for category, starts := range map[string][]string{
 		"Compute":                   {"Compute Engine", "Kubernetes Engine", "Cloud Run", "Cloud Run functions", "Cloud Functions", "App Engine", "Batch"},
-		"Developer Tools":           {"Cloud Build", "Cloud Deploy", "Artifact Registry", "Cloud Source Repositories"},
-		"Storage":                   {"Cloud Storage", "Filestore"},
-		"Databases":                 {"Cloud SQL", "AlloyDB for PostgreSQL", "Spanner", "Bigtable", "Firestore", "Memorystore"},
-		"Analytics":                 {"BigQuery", "Dataflow"},
-		"Integration":               {"Pub/Sub", "Cloud Tasks", "Cloud Scheduler", "Workflows", "Eventarc", "Cloud Data Fusion"},
+		"Developer Tools":           {"Cloud Build", "Cloud Deploy", "Artifact Registry", "Cloud Source Repositories", "Source Repository"},
+		"Storage":                   {"Cloud Storage", "Filestore", "Cloud Filestore"},
+		"Databases":                 {"Cloud SQL", "AlloyDB", "Spanner", "Cloud Spanner", "Bigtable", "Cloud Bigtable",
+			"Firestore", "Cloud Firestore", "Memorystore", "Cloud Memorystore"},
+		"Analytics":                 {"BigQuery", "Dataflow", "Cloud Dataflow"},
+		"Integration":               {"Pub/Sub", "Cloud Pub/Sub", "Cloud Tasks", "Cloud Scheduler", "Workflows", "Eventarc", "Cloud Data Fusion"},
 		"AI and Machine Learning":   {"Vertex AI", "Gemini API"},
 		"Networking":                {"Networking", "Cloud DNS", "Cloud CDN", "Cloud Load Balancing"},
-		"Management and Governance": {"Cloud Logging", "Cloud Monitoring"},
-		"Security":                  {"Security Command Center", "Secret Manager", "Cloud KMS"},
+		"Management and Governance": {"Cloud Logging", "Cloud Monitoring", "Stackdriver"},
+		"Security":                  {"Security Command Center", "Secret Manager", "Cloud KMS", "Cloud Key Management Service"},
 		"Identity":                  {"Managed Microsoft AD", "Identity Platform"},
 	} {
 		for _, start := range starts {
