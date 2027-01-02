@@ -543,18 +543,28 @@ func TestOnlyOlderBills(t *testing.T) {
 	}
 }
 
-// TestAnotherTenant: what one tenant has says nothing of another.
-func TestAnotherTenant(t *testing.T) {
+// TestElsewhere: what one tenant of a PulsusDB has says nothing of another tenant or another PulsusDB.
+func TestElsewhere(t *testing.T) {
 	f := newFixture(t, "2026-12-30", "2027-01-02T11:35")
 	f.export.Add(gcptest.GB()...)
 	f.want("the first tenant", f.run("gcp-a"), run.OK, 0)
 	f.tenant = "beta"
 	f.pulsus.AddSource(f.tenant, "gcp-a")
-	got := f.run("gcp-a")
-	f.want("the second tenant", got, run.OK, 0)
-	if got.Published != 6 {
-		t.Errorf("the second tenant: %+v", got)
+	wantAll := func(what string) {
+		t.Helper()
+		got := f.run("gcp-a")
+		f.want(what, got, run.OK, 0)
+		if got.Published != 6 {
+			t.Errorf("%s: %+v", what, got)
+		}
 	}
+	wantAll("the second tenant")
+	elsewhere := pulsustest.New()
+	elsewhere.AddSource(f.tenant, "gcp-a")
+	server := httptest.NewServer(elsewhere)
+	defer server.Close()
+	f.address = server.URL
+	wantAll("another PulsusDB")
 }
 
 // dayFirst is a provider whose scopes have the day before the bill.

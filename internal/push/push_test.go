@@ -3,6 +3,7 @@ package push
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -591,8 +592,9 @@ func TestAnswers(t *testing.T) {
 		name   string
 		before setup // what PulsusDB has
 		knobs  func(e *env) pulsustest.Knobs
-		check  bool // --validate-only
-		empty  bool // a day without lines
+		check  bool   // --validate-only
+		empty  bool   // a day without lines
+		file   string // another file than push5
 		seq    []uint64
 		want   []string
 		kind   Kind
@@ -682,6 +684,7 @@ func TestAnswers(t *testing.T) {
 			e.registerRaw(e.m1)
 			e.rawUpload(e.delivery(headerOnly(e.t), 2, nil, e.m1), "another", 1, []uint64{0, 0, 0}, true)
 		}, want: refusal, kind: Unchanged},
+		{name: "the same sequence, an empty file", file: headerOnly(t), before: another(1, seqD02...), want: refusal, kind: Failed, reason: "sequence_conflict"},
 		{name: "the same ID, other lines", before: func(e *env, _ *Delivery) {
 			e.registerRaw(e.m1)
 			e.rawUpload(e.delivery("../../testdata/v122.csv", 2, nil, e.m1), idD02, 1, seqD02, false)
@@ -713,11 +716,12 @@ func TestAnswers(t *testing.T) {
 	} {
 		t.Run(r.name, func(t *testing.T) {
 			e := newEnv(t)
-			path := push5
+			path := cmp.Or(r.file, push5)
 			if r.empty {
 				path = headerOnly(t)
 			}
 			d := e.delivery(path, 2, seqD02, e.m1)
+			d.NoLines = r.empty
 			if r.seq != nil {
 				d.Sequence = r.seq
 			}

@@ -109,6 +109,7 @@ type Delivery struct {
 	SourceReadAt time.Time // when the export was read; the zero time for a source that is not sent by day
 	Manifest     manifest.Manifest
 	ValidateOnly bool
+	NoLines      bool // a day without lines: its sequence is one that no lines have
 	RowCount     uint64
 	ContentHash  string
 	Totals       map[string]focus.Totals
