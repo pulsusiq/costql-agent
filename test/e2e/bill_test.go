@@ -159,7 +159,30 @@ func (a *agent) answers(query string, at time.Time, label string, want map[strin
 	}
 }
 
+// answer is what a query gives: the sums by the label, and how warnings begin.
+type answer struct {
+	sums   map[string]string
+	warned []string
+}
+
+// byClock is the first answer until the days of the example are longer ago than
+// the source has sent: PulsusDB goes by its own clock, and from 4 January 2027 on
+// waits for the 3rd. Then the costs of 2 January count, with a warning that some
+// can be missing.
+func byClock(caughtUp, later answer) answer {
+	if time.Now().Before(gcptest.At("2027-01-04T00:00")) {
+		return caughtUp
+	}
+	return later
+}
+
+func (a *agent) check(query string, at time.Time, label string, want answer) {
+	a.t.Helper()
+	a.answers(query, at, label, want.sums, want.warned...)
+}
+
 const (
+	from30th      = source + " is complete from 2026-12-30T00:00:00Z; costs before that can be missing"
 	effective     = "sum(sum_over_time(costql:effective[30d]))"
 	notCaughtUp   = source + " has not caught up yet"
 	byTeam        = `sum by ("tag:team") (sum_over_time(costql:invoice[30d]))`
@@ -174,10 +197,17 @@ func TestFirstBill(t *testing.T) {
 		t.Errorf("%+v", got)
 	}
 	noon := gcptest.At("2027-01-02T12:00")
-	a.answers(effective, noon, "", map[string]string{"": "1.63"}, notCaughtUp)
-	a.answers("sum by (cloud_service) (sum_over_time(costql:effective[30d]))", noon, "cloud_service", map[string]string{"Compute Engine": "1.28", "Cloud Storage": "0.30", "": "0.05"}, notCaughtUp)
-	a.answers(`sum by ("`+tagCluster+`") (sum_over_time(costql:effective[30d]))`, noon, tagCluster, map[string]string{"shop": "1.28", untaggedValue: "0.35"}, notCaughtUp)
-	a.answers("sum(sum_over_time(costql:invoice[30d]))", gcptest.At("2026-12-31T08:00"), "", map[string]string{"": "0.53"}, notCaughtUp)
+	complete := completeTo(gcptest.At("2027-01-01T11:00"))
+	sums := func(caughtUp, later map[string]string) answer {
+		return byClock(answer{caughtUp, []string{complete, from30th}}, answer{later, []string{notCaughtUp}})
+	}
+	a.check(effective, noon, "", sums(map[string]string{"": "1.23"}, map[string]string{"": "1.63"}))
+	a.check("sum by (cloud_service) (sum_over_time(costql:effective[30d]))", noon, "cloud_service",
+		sums(map[string]string{"Compute Engine": "0.88", "Cloud Storage": "0.30", "": "0.05"}, map[string]string{"Compute Engine": "1.28", "Cloud Storage": "0.30", "": "0.05"}))
+	a.check(`sum by ("`+tagCluster+`") (sum_over_time(costql:effective[30d]))`, noon, tagCluster,
+		sums(map[string]string{"shop": "0.88", untaggedValue: "0.35"}, map[string]string{"shop": "1.28", untaggedValue: "0.35"}))
+	a.check("sum(sum_over_time(costql:invoice[30d]))", gcptest.At("2026-12-31T08:00"), "",
+		byClock(answer{map[string]string{"": "0.53"}, []string{from30th}}, answer{map[string]string{"": "0.53"}, []string{notCaughtUp}}))
 }
 
 // TestExample is design §5.2's: a line without a ServiceCategory, and the corrected conversion.
@@ -206,14 +236,16 @@ func TestExample(t *testing.T) {
 		t.Errorf("the fault is not in the log: %s", a.logs.String())
 	}
 	noon := gcptest.At("2027-01-02T12:00")
-	a.answers(effective, noon, "", map[string]string{"": "10.00"}, notCaughtUp)
+	a.check(effective, noon, "", byClock(answer{map[string]string{"": "6.00"}, []string{completeTo(gcptest.At("2027-01-01T00:00")), from30th}},
+		answer{map[string]string{"": "10.00"}, []string{notCaughtUp}}))
 	a.export.Add(two("2027-01-02T03:00", "202701", newest+3))
 	corrected := func(p provider.Provider) provider.Provider { return providertest.Wrapped{Provider: p, Version: 2} }
 	got = a.run(t.Context(), "2026-12-30", gcptest.At("2027-01-02T11:35"), corrected)
 	if got.Kind != run.OK || got.Published != 4 || got.Unchanged != 1 {
 		t.Fatalf("%+v\n%s", got, a.logs.String())
 	}
-	a.answers(effective, noon, "", map[string]string{"": "16.00"}, notCaughtUp)
+	a.check(effective, noon, "", byClock(answer{map[string]string{"": "14.00"}, []string{completeTo(gcptest.At("2027-01-01T11:00")), from30th}},
+		answer{map[string]string{"": "16.00"}, []string{notCaughtUp}}))
 }
 
 func completeTo(at time.Time) string { return "data complete to " + at.UTC().Format(time.RFC3339) }

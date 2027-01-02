@@ -97,7 +97,7 @@ func (f *fixture) run(ctx context.Context, e env, args []string) result {
 	if e.stdout == nil {
 		e.stdout, e.stderr = &out, &errb
 	}
-	code := run(ctx, args, e)
+	code := execute(ctx, args, e)
 	return result{code: code, stdout: out.String(), stderr: errb.String(), requests: f.st.Log()[before:]}
 }
 
@@ -505,7 +505,7 @@ func TestSameDeliveryTwice(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		var out, errb bytes.Buffer
-		a.code = run(context.Background(), f.args(push5), f.env(&out, &errb))
+		a.code = execute(context.Background(), f.args(push5), f.env(&out, &errb))
 		a.stdout = out.String()
 		close(done)
 	}()

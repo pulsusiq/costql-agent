@@ -20,13 +20,15 @@ jobs:
       - name: gofmt
         run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
       - name: vet
-        run: go vet ./...
+        run: |
+          go vet ./...
+          go vet -tags e2e ./test/...
       - name: build
         run: go build ./...
       - name: test
         run: go test -race ./...
       - name: memory
-        run: go test -count=1 -run '^TestPushMemoryFlat$' ./cmd/costql-agent/
+        run: go test -count=1 -run 'MemoryFlat$' ./cmd/costql-agent/
       - name: generated FOCUS columns
         run: |
           git clone --quiet --depth 1 --branch v1.5 https://github.com/FinOps-Open-Cost-and-Usage-Spec/FOCUS_Spec.git "$RUNNER_TEMP/focus"

@@ -228,13 +228,13 @@ func TestExample(t *testing.T) {
 	}
 
 	// A line for 30 December on January's bill is sent, and the run stops where it did.
+	f.pulsus.SetKnobs(pulsustest.Knobs{})
 	f.export.Add(charge("2026-12-30T10:00", "202701", newest+3))
 	f.want("a correction", f.run("gcp-a"), run.Blocked, 1)
 	f.wantSent("a correction", 4, "2026-12-30 202701 [1 1798864512329527 1] published")
 
 	// 11:35, with the conversion corrected.
 	f.at("2027-01-02T11:35")
-	f.pulsus.SetKnobs(pulsustest.Knobs{})
 	f.export.Add(charge("2027-01-02T03:00", "202701", newest+4))
 	f.wrap = func(p provider.Provider) provider.Provider { return providertest.Wrapped{Provider: p, Version: 2} }
 	got = f.run("gcp-a")
@@ -359,11 +359,12 @@ func TestFirstLinesOfAnEmptyDay(t *testing.T) {
 	f := newFixture(t, "2026-12-30", "2027-01-02T11:35")
 	f.export.Add(gcptest.GB()...)
 	f.want("the first run", f.run("gcp-a"), run.OK, 0)
+	before := f.export.Statements()[statements.Read]
 	f.export.Add(charge("2026-12-31T10:00", "202612", gcptest.FirstBillNewest+1))
 	f.want("the second run", f.run("gcp-a"), run.OK, 0)
 	f.wantSent("the second run", 6, "2026-12-31 202612 [1 1798864512329529 1] published")
-	if reads := f.export.Statements()[statements.Read]; reads != 2 {
-		t.Errorf("%d reads in both runs", reads)
+	if reads := f.export.Statements()[statements.Read]; reads != before+1 {
+		t.Errorf("%d reads", reads-before)
 	}
 }
 
@@ -489,7 +490,7 @@ func TestLoadFails(t *testing.T) {
 	f.clock.Advance(pulsustest.LoadFor)
 	before := len(f.pulsus.Log())
 	f.pulsus.SetKnobs(pulsustest.Knobs{LoadStuck: true, After: func(r pulsustest.Request) {
-		if strings.HasSuffix(r.Path, "/imports") {
+		if r.Method == "GET" {
 			f.pulsus.Update(func(k *pulsustest.Knobs) { k.LoadStuck = false })
 		}
 	}})

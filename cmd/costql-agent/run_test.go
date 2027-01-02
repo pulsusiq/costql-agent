@@ -204,7 +204,7 @@ func TestAnotherAccount(t *testing.T) {
 // TestNothingOfTheBill: what stands on a bill, and the texts of both services, are in neither stream.
 func TestNothingOfTheBill(t *testing.T) {
 	marked := func(line gcptest.Line, cost string) gcptest.Line {
-		return line.With(gcptest.Line{"service_description": "MARKER", "project_id": "MARKER", "cost_type": "MARKER", "cost": cost,
+		return line.With(gcptest.Line{"service_description": "MARKER", "project_id": "MARKER", "cost_type": "MARKER", "cost": cost, //nolint:gosec // invented
 			"labels": `[{"key":"MARKER","value":"MARKER"}]`, "credits": `[{"type":"MARKER","id":null,"full_name":null,"name":"MARKER","amount":"-31.4159"}]`})
 	}
 	for _, c := range []struct {
