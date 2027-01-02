@@ -184,13 +184,14 @@ func (a *agent) check(query string, at time.Time, label string, want answer) {
 }
 
 const (
-	from30th      = source + " is complete from 2026-12-30T00:00:00Z; costs before that can be missing"
 	effective     = "sum(sum_over_time(costql:effective[30d]))"
 	notCaughtUp   = source + " has not caught up yet"
 	byTeam        = `sum by ("tag:team") (sum_over_time(costql:invoice[30d]))`
 	tagCluster    = "tag:goog-k8s-cluster-name"
 	untaggedValue = "(untagged)"
 )
+
+var from30th = completeFrom("2026-12-30")
 
 func TestFirstBill(t *testing.T) {
 	a := newAgent(t)
@@ -252,6 +253,10 @@ func TestExample(t *testing.T) {
 
 func completeTo(at time.Time) string { return "data complete to " + at.UTC().Format(time.RFC3339) }
 
+func completeFrom(day string) string {
+	return source + " is complete from " + day + "T00:00:00Z; costs before that can be missing"
+}
+
 // TestCompleteTo counts its days from today, since PulsusDB goes by its own clock.
 func TestCompleteTo(t *testing.T) {
 	a := newAgent(t)
@@ -264,10 +269,10 @@ func TestCompleteTo(t *testing.T) {
 	startDay := today.AddDate(0, 0, -2).Format(time.DateOnly)
 	a.export.Add(charge(today.Add(-25*time.Hour), "2", now.Add(-time.Minute)), charge(today.Add(-time.Hour), "4", now.Add(-time.Minute)))
 	a.runs(startDay, now, run.OK)
-	a.answers(effective, time.Now(), "", map[string]string{"": "2.00"}, completeTo(today.Add(-24*time.Hour)))
+	a.answers(effective, time.Now(), "", map[string]string{"": "2.00"}, completeTo(today.Add(-24*time.Hour)), completeFrom(startDay))
 	a.export.Add(charge(today, "8", now))
 	a.runs(startDay, now, run.OK)
-	a.answers(effective, time.Now(), "", map[string]string{"": "2.00"}, completeTo(now.Add(-24*time.Hour).Truncate(time.Hour)))
+	a.answers(effective, time.Now(), "", map[string]string{"": "2.00"}, completeTo(now.Add(-24*time.Hour).Truncate(time.Hour)), completeFrom(startDay))
 }
 
 // TestEarlierStart: a start that moves back holds "complete to" back until the days meet.
@@ -283,7 +288,7 @@ func TestEarlierStart(t *testing.T) {
 	late, early := day(10).Format(time.DateOnly), day(18).Format(time.DateOnly)
 	a.runs(late, now, run.OK)
 	complete := completeTo(now.Add(-24 * time.Hour).Truncate(time.Hour))
-	a.answers(effective, time.Now(), "", map[string]string{"": "2.00"}, complete)
+	a.answers(effective, time.Now(), "", map[string]string{"": "2.00"}, complete, completeFrom(late))
 	// A stop once the first of the earlier days is published.
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -292,9 +297,9 @@ func TestEarlierStart(t *testing.T) {
 		t.Fatalf("%+v\n%s", got, a.logs.String())
 	}
 	a.ask(effective, time.Now(), "")
-	a.answers(effective, time.Now(), "", map[string]string{"": "2.00"}, completeTo(day(17)))
+	a.answers(effective, time.Now(), "", map[string]string{"": "2.00"}, completeTo(day(17)), completeFrom(early))
 	a.runs(early, now, run.OK)
-	a.answers(effective, time.Now(), "", map[string]string{"": "4.00"}, complete)
+	a.answers(effective, time.Now(), "", map[string]string{"": "4.00"}, complete, completeFrom(early))
 	if got := a.runs(late, now, run.Refused); got.Reason != "start_day cannot move forward: PulsusDB has costs from "+early {
 		t.Errorf("%+v", got)
 	}
@@ -334,7 +339,7 @@ func TestNovember(t *testing.T) {
 	a.export.Add(gcptest.GM()...)
 	a.runs("2026-11-02", gcptest.At("2026-12-04T11:35"), run.OK)
 	end := gcptest.At("2026-12-01T00:00")
-	a.answers("sum(sum_over_time(costql:invoice[30d]))", end, "", map[string]string{"": "192.99"})
-	a.answers(byTeam, end, "tag:team", map[string]string{"pay": "124.00", "data": "53.00", untaggedValue: "15.99"})
-	a.answers(`sum(sum_over_time(costql:invoice{charge_category="Tax"}[30d]))`, end, "", map[string]string{"": "14.00"})
+	a.answers("sum(sum_over_time(costql:invoice[30d]))", end, "", map[string]string{"": "192.99"}, notCaughtUp)
+	a.answers(byTeam, end, "tag:team", map[string]string{"pay": "124.00", "data": "53.00", untaggedValue: "15.99"}, notCaughtUp)
+	a.answers(`sum(sum_over_time(costql:invoice{charge_category="Tax"}[30d]))`, end, "", map[string]string{"": "14.00"}, notCaughtUp)
 }
