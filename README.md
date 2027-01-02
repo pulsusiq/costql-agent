@@ -87,7 +87,8 @@ $ costql-agent run --config agent.yaml --once; echo $?
 ```
 
 `check` has BigQuery plan the statements of a run, which reads nothing but shows a
-column that is missing or of another type, and then
+column that is missing or of another type, if BigQuery names the columns of a statement
+that it only plans, and then
 reads four columns of the export to find its first day. It sends nothing to PulsusDB.
 If Google refuses a statement, `detail` is what Google says.
 

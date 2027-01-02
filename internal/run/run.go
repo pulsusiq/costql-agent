@@ -215,7 +215,7 @@ func (o *once) prepare(ctx context.Context, dir string, item Item, d provider.De
 		return nil, err
 	}
 	prepared := &push.Delivery{Source: o.result.Source, Dataset: d.Dataset, Scope: d.Scope.Parts, Sequence: end.Sequence, SourceReadAt: o.found.ReadAt,
-		Manifest: o.provider.Manifest(), RowCount: summary.Rows(), ContentHash: summary.ContentHash(), Totals: summary.Totals(), Parts: parts}
+		Manifest: o.provider.Manifest(), NoLines: !item.hasLines(), RowCount: summary.Rows(), ContentHash: summary.ContentHash(), Totals: summary.Totals(), Parts: parts}
 	prepared.Respool = func(ctx context.Context, rowsPerPart uint64) (again *parquet.Spooled, contentHash string, err error) {
 		if err := prepared.Parts.Remove(); err != nil {
 			return nil, "", err

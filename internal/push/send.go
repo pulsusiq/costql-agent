@@ -166,7 +166,7 @@ func (p *pushRun) overtaken(im importView) Kind {
 			return Refused // a newer agent has this source
 		}
 		return Older
-	case im.Reason == "sequence_conflict" && p.d.RowCount == 0 && slices.Equal(im.ActiveSequence, p.d.Sequence):
+	case im.Reason == "sequence_conflict" && p.d.NoLines && slices.Equal(im.ActiveSequence, p.d.Sequence):
 		return Unchanged // a day without lines is there
 	case im.Reason == "sequence_conflict":
 		return Failed
