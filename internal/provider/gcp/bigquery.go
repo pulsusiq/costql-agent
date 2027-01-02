@@ -54,7 +54,7 @@ func googleLogin() func(ctx context.Context) (*http.Client, error) {
 		defer mu.Unlock()
 		if tokens == nil {
 			// The token source outlives the request that made it.
-			lasting := context.WithValue(context.WithoutCancel(ctx), oauth2.HTTPClient, &http.Client{Timeout: answerLimit})
+			lasting := context.WithValue(context.WithoutCancel(ctx), oauth2.HTTPClient, &http.Client{Timeout: answerLimit, CheckRedirect: direct})
 			found, err := googleauth.FindDefaultCredentials(lasting, googleScope)
 			if err != nil {
 				return nil, err
@@ -67,6 +67,9 @@ func googleLogin() func(ctx context.Context) (*http.Client, error) {
 		return &http.Client{Transport: &oauth2.Transport{Source: tokens}}, nil
 	}
 }
+
+// direct follows no redirect: what a request carries is for its own address.
+func direct(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 
 // bigquery sends the statements.
 type bigquery struct {
@@ -129,15 +132,18 @@ type queryRequest struct {
 	DryRun             bool        `json:"dryRun,omitempty"`
 }
 
+type field struct {
+	Name string `json:"name"`
+	Type string `json:"type"`
+}
+
 type queryAnswer struct {
 	JobComplete  bool `json:"jobComplete"`
 	JobReference struct {
 		JobID string `json:"jobId"`
 	} `json:"jobReference"`
 	Schema struct {
-		Fields []struct {
-			Name string `json:"name"`
-		} `json:"fields"`
+		Fields []field `json:"fields"`
 	} `json:"schema"`
 	Rows []struct {
 		Cells []struct {
@@ -170,9 +176,12 @@ func (b *bigquery) begin(ctx context.Context, name string, parameters []paramete
 
 // plan has Google check a statement without running it, and says how many bytes
 // it would read. No line of the export is read, so the error keeps Google's text.
-func (b *bigquery) plan(ctx context.Context, name string, parameters []parameter) (int64, error) {
+func (b *bigquery) plan(ctx context.Context, name string, wanted []string, parameters []parameter) (int64, error) {
 	answer, err := b.begin(ctx, name, parameters, true)
 	if err != nil {
+		return 0, err
+	}
+	if _, err := answer.order(name, wanted); err != nil {
 		return 0, err
 	}
 	read, err := strconv.ParseInt(answer.TotalBytesProcessed, 10, 64)
@@ -236,19 +245,28 @@ func (b *bigquery) question(ctx context.Context, name, job, token string) (query
 	return b.request(ctx, name, http.MethodGet, b.queriesURL()+"/"+url.PathEscape(job)+"?"+query.Encode(), nil)
 }
 
-// keep takes an answer's rows, each column by its name.
-func (a *answers) keep(answer queryAnswer) error {
-	order := make([]int, len(a.wanted))
-	for i, name := range a.wanted {
-		at := slices.IndexFunc(answer.Schema.Fields, func(field struct {
-			Name string `json:"name"`
-		}) bool {
-			return field.Name == name
-		})
+// order is where the wanted columns stand in a statement's rows, each found by
+// its name and of the type that it has to have.
+func (q *queryAnswer) order(statement string, wanted []string) ([]int, error) {
+	order := make([]int, len(wanted))
+	for i, name := range wanted {
+		at := slices.IndexFunc(q.Schema.Fields, func(column field) bool { return column.Name == name })
 		if at < 0 {
-			return &provider.Error{Kind: provider.Refused, Text: a.name + ": no column " + name}
+			return nil, &provider.Error{Kind: provider.Refused, Text: statement + ": no column " + name}
+		}
+		if got, want := q.Schema.Fields[at].Type, typeOf(name); got != want {
+			return nil, &provider.Error{Kind: provider.Refused, Text: fmt.Sprintf("%s: column %s is %s, not %s", statement, name, got, want)}
 		}
 		order[i] = at
+	}
+	return order, nil
+}
+
+// keep takes an answer's rows.
+func (a *answers) keep(answer queryAnswer) error {
+	order, err := answer.order(a.name, a.wanted)
+	if err != nil {
+		return err
 	}
 	a.token, a.page = answer.PageToken, make([][]*string, 0, len(answer.Rows))
 	for _, row := range answer.Rows {
@@ -365,9 +383,9 @@ func send(ctx context.Context, client *http.Client, method, address string, body
 	if body != nil {
 		request.Header.Set("Content-Type", "application/json")
 	}
-	direct := *client
-	direct.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	response, err := direct.Do(request)
+	here := *client
+	here.CheckRedirect = direct
+	response, err := here.Do(request)
 	if err != nil {
 		return 0, nil, err
 	}

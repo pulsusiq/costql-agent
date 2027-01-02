@@ -42,7 +42,7 @@ func readParameters(changes []provider.Change, until int64) []parameter {
 	var latest int64
 	for _, change := range changes {
 		scopes = append(scopes, change.Scope.String())
-		from, _ := bounds(change.Scope.Bill())
+		from, _ := bounds(change.Bill)
 		if day := dayBegins(change.Day); day.After(from) {
 			from = day
 		}
@@ -62,7 +62,7 @@ func readParameters(changes []provider.Change, until int64) []parameter {
 
 // Read gives the changes' lines as FOCUS rows, a delivery for each scope.
 func (g *google) Read(ctx context.Context, changes []provider.Change, until int64, emit func(provider.Delivery) error) error {
-	r := &reading{log: g.bigquery.log, unknown: unknowns{}}
+	r := &reading{log: g.bigquery.log, unknown: unknowns{}, mappingVersion: g.manifest.MappingVersion}
 	defer r.unknown.log(r.log)
 	for len(changes) > 0 {
 		size := batch(changes)
@@ -87,8 +87,9 @@ var (
 
 // reading is what the batches of one Read have in common.
 type reading struct {
-	log     *slog.Logger
-	unknown unknowns
+	log            *slog.Logger
+	unknown        unknowns
+	mappingVersion uint64
 }
 
 // cut makes a delivery for each change of its lines, which come in the changes' order.
@@ -177,7 +178,7 @@ func (s *scopeRows) next() (focus.Row, error) {
 		s.newLines++
 	}
 	for _, column := range charge.unknown {
-		s.unknown.add(column, s.change.Scope, s.lines)
+		s.unknown.add(column, s.change, s.lines)
 	}
 	for i := range columns {
 		s.row[i] = columns[i].value(charge)
@@ -191,12 +192,13 @@ func (s *scopeRows) whole() error {
 	if s.newLines >= s.change.NewLines {
 		return io.EOF
 	}
-	s.log.Error("lines missing", "day", s.change.Day, "bill", s.change.Scope.Bill(), "counted", s.change.NewLines, "read", s.newLines)
+	s.log.Error("lines missing", "day", s.change.Day, "bill", s.change.Bill, "counted", s.change.NewLines, "read", s.newLines)
 	return errMissingLines
 }
 
+// end has the sequence as manifest.json names its elements.
 func (s *scopeRows) end() provider.End {
-	return provider.End{Sequence: sequence(s.latest, s.lines), Source: s.source}
+	return provider.End{Sequence: provider.Sequence{s.mappingVersion, uint64(s.latest), s.lines}, Source: s.source} //nolint:gosec // a time after 1970
 }
 
 // addSource adds the line to what the export's own lines come to. It reads the

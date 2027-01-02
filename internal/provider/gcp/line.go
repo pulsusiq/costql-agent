@@ -2,6 +2,7 @@ package gcp
 
 import (
 	"errors"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -22,6 +23,17 @@ var (
 		adjustment_type adjustment_mode adjustment_id adjustment_description transaction_type seller_name
 		consumption_model_id consumption_model_description applied_subscription_instance_id subscription_instance_id row_key`)
 )
+
+// integerColumns are those of the three that hold a whole number; the others are texts.
+var integerColumns = strings.Fields("new_lines latest_export_us other_accounts usage_start_us usage_end_us export_us")
+
+// typeOf is the BigQuery type that a column has to have.
+func typeOf(column string) string {
+	if slices.Contains(integerColumns, column) {
+		return "INTEGER"
+	}
+	return "STRING"
+}
 
 // places says where each column stands in a row.
 type places map[string]int

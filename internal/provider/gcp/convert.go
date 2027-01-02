@@ -257,10 +257,10 @@ func (c *charge) classify(adjustment adjustmentRow) {
 	switch kind := c.text("cost_type"); {
 	case kind == "tax":
 		c.category = "Tax"
-	case kind == "rounding_error", c.text("service_description") == "Invoice":
-		c.category = "Adjustment"
 	case kind == "adjustment" && !adjustment.correction:
 		c.category = adjustment.category
+	case kind == "rounding_error", c.text("service_description") == "Invoice":
+		c.category = "Adjustment"
 	default:
 		c.category, c.priced = "Usage", true
 		c.fee = c.text("subscription_instance_id") != "" && !c.ownModel()

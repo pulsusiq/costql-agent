@@ -100,16 +100,27 @@ func (g *google) Changed(ctx context.Context, runStart time.Time, since *int64) 
 		if err != nil {
 			return err
 		}
-		scope := scopeOf(row)
-		found.Changes = append(found.Changes, provider.Change{Scope: scope, Day: scope.Day(), Bill: scope.Bill(), LatestExport: latest, After: after, NewLines: uint64(lines)}) //nolint:gosec // a count
+		found.Changes = append(found.Changes, provider.Change{Scope: scopeOf(row), Day: row.text("usage_day"), Bill: row.text("invoice_month"), LatestExport: latest, After: after, NewLines: uint64(lines)}) //nolint:gosec // a count
 		found.Until = max(found.Until, latest)
 		return nil
 	})
 	return found, err
 }
 
+// whole is what the table has, all bills together.
+func (g *google) whole(ctx context.Context) (report provider.Report, err error) {
+	rows, err := g.bigquery.run(ctx, statements.First, firstColumns, []parameter{textParameter("billing_account", g.settings.BillingAccount)})
+	if err != nil {
+		return report, err
+	}
+	return report, rows.each(func(row record) error { return addFirst(&report, row) })
+}
+
 // Newest is the newest export time of the whole table.
-func (g *google) Newest(context.Context) (int64, error) { return 0, nil }
+func (g *google) Newest(ctx context.Context) (int64, error) {
+	report, err := g.whole(ctx)
+	return report.NewestExport, err
+}
 
 // Check asks Google about the two statements of a run without running them, and
 // then where the export begins.
@@ -120,24 +131,23 @@ func (g *google) Check(ctx context.Context) (provider.Report, error) {
 		change.LatestExport = now.UnixMicro()
 		first = append(first, change)
 	}
-	report := provider.Report{StartDay: g.settings.StartDay}
+	var wouldRead int64
 	for _, statement := range []struct {
 		name       string
+		columns    []string
 		parameters []parameter
-	}{{statements.Changed, g.changedParameters(g.beginning())}, {statements.Read, readParameters(first, now.UnixMicro())}} {
-		read, err := g.bigquery.plan(ctx, statement.name, statement.parameters)
+	}{{statements.Changed, changedColumns, g.changedParameters(g.beginning())}, {statements.Read, lineColumns, readParameters(first, now.UnixMicro())}} {
+		read, err := g.bigquery.plan(ctx, statement.name, statement.columns, statement.parameters)
 		if err != nil {
 			return provider.Report{}, err
 		}
-		report.ReadBytes += read
+		wouldRead += read
 	}
-	rows, err := g.bigquery.run(ctx, statements.First, firstColumns, []parameter{textParameter("billing_account", g.settings.BillingAccount)})
+	report, err := g.whole(ctx)
 	if err != nil {
 		return provider.Report{}, err
 	}
-	if err := rows.each(func(row record) error { return addFirst(&report, row) }); err != nil {
-		return provider.Report{}, err
-	}
+	report.StartDay, report.ReadBytes = g.settings.StartDay, wouldRead
 	switch {
 	case report.Lines == 0:
 		report.Warnings = append(report.Warnings, provider.NoLine)

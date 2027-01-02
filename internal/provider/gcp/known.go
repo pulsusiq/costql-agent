@@ -25,13 +25,13 @@ type unknowns map[string]*unknown
 
 type unknown struct {
 	count uint64
-	first provider.ScopeKey
+	first provider.Change
 	row   uint64
 }
 
-func (u unknowns) add(column string, scope provider.ScopeKey, row uint64) {
+func (u unknowns) add(column string, change provider.Change, row uint64) {
 	if u[column] == nil {
-		u[column] = &unknown{first: scope, row: row}
+		u[column] = &unknown{first: change, row: row}
 	}
 	u[column].count++
 }
@@ -39,7 +39,7 @@ func (u unknowns) add(column string, scope provider.ScopeKey, row uint64) {
 func (u unknowns) log(log *slog.Logger) {
 	for _, column := range slices.Sorted(maps.Keys(u)) {
 		log.Warn("unknown value", "column", column, "count", u[column].count,
-			"day", u[column].first.Day(), "bill", u[column].first.Bill(), "row_ordinal", u[column].row)
+			"day", u[column].first.Day, "bill", u[column].first.Bill, "row_ordinal", u[column].row)
 	}
 }
 

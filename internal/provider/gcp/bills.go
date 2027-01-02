@@ -70,7 +70,7 @@ func (g *google) Sends(change provider.Change) bool {
 	}
 	running := billsOn(start)
 	first := running[len(running)-1]
-	bill := change.Scope.Bill()
+	bill := change.Bill
 	if bill < first {
 		return false
 	}
