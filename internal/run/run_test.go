@@ -42,6 +42,7 @@ type fixture struct {
 	address     string
 	clock       *pulsustest.Clock
 	dir         string
+	tenant      string
 	logs        bytes.Buffer
 	startDay    string
 	rowsPerPart uint64
@@ -52,7 +53,7 @@ type fixture struct {
 
 func newFixture(t *testing.T, startDay, now string) *fixture {
 	t.Helper()
-	f := &fixture{t: t, export: gcptest.New(t), pulsus: pulsustest.New(), clock: pulsustest.NewClock(), dir: t.TempDir(),
+	f := &fixture{t: t, export: gcptest.New(t), pulsus: pulsustest.New(), clock: pulsustest.NewClock(), dir: t.TempDir(), tenant: tenant,
 		startDay: startDay, rowsPerPart: 1_000_000, fs: parquet.OS, wrap: func(p provider.Provider) provider.Provider { return p }}
 	f.at(now)
 	f.pulsus.Now = f.clock.Now
@@ -87,7 +88,7 @@ func (f *fixture) runCtx(ctx context.Context, id string) run.Result {
 	if err != nil {
 		f.t.Fatal(err)
 	}
-	runner := run.Runner{Push: push.NewClient(push.Config{URL: f.address, Tenant: tenant, Clock: f.clock, PollTimeout: f.pollTimeout, Log: log}),
+	runner := run.Runner{Push: push.NewClient(push.Config{URL: f.address, Tenant: f.tenant, Clock: f.clock, PollTimeout: f.pollTimeout, Log: log}),
 		State: st, FS: f.fs, SpoolDir: filepath.Join(f.dir, "spool"), RowsPerPart: f.rowsPerPart, Clock: f.clock, Log: log}
 	result := runner.Once(ctx, id, f.wrap(google))
 	if left, err := os.ReadDir(filepath.Join(f.dir, "spool")); err == nil && len(left) > 0 {
@@ -518,6 +519,86 @@ func TestFirstChargeLate(t *testing.T) {
 	if len(sent) != 28 || sent[0] != "2026-11-02 202611 [0 0 0] published" || sent[26] != "2026-11-28 202611 [0 0 0] published" ||
 		sent[27] != fmt.Sprintf("2026-11-29 202611 [1 %d 1] published", gcptest.At("2026-11-29T15:00").UnixMicro()) {
 		t.Errorf("sent %s", strings.Join(sent, "\n"))
+	}
+}
+
+// TestOnlyOlderBills: an account whose charges all stand on bills before the first one.
+func TestOnlyOlderBills(t *testing.T) {
+	f := newFixture(t, "2026-12-30", "2027-01-02T12:00")
+	f.export.Add(charge("2026-10-20T10:00", "202610", gcptest.At("2026-12-31T10:00").UnixMicro()))
+	f.want("two days after the last export", f.run("gcp-a"), run.OK, 0)
+	f.wantSent("two days after the last export", 0)
+	if strings.Contains(f.logs.String(), provider.NoLine) {
+		t.Error("the export is said to have no line")
+	}
+	f.at("2027-01-05T12:00")
+	got := f.run("gcp-a")
+	f.want("five days after it", got, run.OK, 0)
+	if got.Published != 8 || got.ReportedTo != "2027-01-05" {
+		t.Errorf("five days after it: %+v", got)
+	}
+	if asked := f.export.Statements()[statements.First]; asked != 1 {
+		t.Errorf("first.sql sent %d times", asked)
+	}
+}
+
+// TestAnotherTenant: what one tenant has says nothing of another.
+func TestAnotherTenant(t *testing.T) {
+	f := newFixture(t, "2026-12-30", "2027-01-02T11:35")
+	f.export.Add(gcptest.GB()...)
+	f.want("the first tenant", f.run("gcp-a"), run.OK, 0)
+	f.tenant = "beta"
+	f.pulsus.AddSource(f.tenant, "gcp-a")
+	got := f.run("gcp-a")
+	f.want("the second tenant", got, run.OK, 0)
+	if got.Published != 6 {
+		t.Errorf("the second tenant: %+v", got)
+	}
+}
+
+// dayFirst is a provider whose scopes have the day before the bill.
+type dayFirst struct{ provider.Provider }
+
+func swapped(changes []provider.Change) []provider.Change {
+	out := slices.Clone(changes)
+	for i := range out {
+		out[i].Scope = swappedScope(out[i].Scope)
+	}
+	return out
+}
+
+func swappedScope(scope provider.ScopeKey) provider.ScopeKey {
+	return provider.ScopeKey{Parts: []string{scope.Parts[0], scope.Parts[2], scope.Parts[1]}}
+}
+
+func (d dayFirst) Bills(day string) []provider.Change { return swapped(d.Provider.Bills(day)) }
+
+func (d dayFirst) Changed(ctx context.Context, runStart time.Time, since *int64) (provider.Found, error) {
+	found, err := d.Provider.Changed(ctx, runStart, since)
+	found.Changes = swapped(found.Changes)
+	return found, err
+}
+
+func (d dayFirst) Read(ctx context.Context, changes []provider.Change, until int64, emit func(provider.Delivery) error) error {
+	return d.Provider.Read(ctx, swapped(changes), until, func(delivery provider.Delivery) error {
+		delivery.Scope = swappedScope(delivery.Scope)
+		return emit(delivery)
+	})
+}
+
+// TestScopeOrder: where day and bill stand in a scope is the provider's own.
+func TestScopeOrder(t *testing.T) {
+	f := newFixture(t, "2026-12-30", "2027-01-02T11:35")
+	f.export.Add(gcptest.GB()...)
+	f.wrap = func(p provider.Provider) provider.Provider {
+		return dayFirst{providertest.Wrapped{Provider: p, End: func(end *provider.End) { end.Source = provider.Totals{"USD": dec.D{}} }}}
+	}
+	for _, name := range []string{"stopped", "stopped in front of it"} {
+		got := f.run("gcp-a")
+		f.want(name, got, run.Blocked, 1)
+		if got.Day != "2026-12-30" || got.Bill != "202612" {
+			t.Errorf("%s: %+v", name, got)
+		}
 	}
 }
 

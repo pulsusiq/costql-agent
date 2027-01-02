@@ -12,9 +12,14 @@ import (
 )
 
 // ProductionID is a production delivery's ID: the SHA-256 of the RFC 8785 array
-// [source, dataset, [scope…], "mapping version", ["sequence element"…]]. A day
-// without lines has one sequence under every version, so the version stands apart.
-func ProductionID(source string, dataset focus.Dataset, scope []string, mappingVersion uint64, seq []uint64) string {
+// [source, dataset, [scope…], ["sequence element"…]].
+func ProductionID(source string, dataset focus.Dataset, scope []string, seq []uint64) string {
+	return idOf([]any{source, string(dataset), scope, seqText(seq)})
+}
+
+// DayID is that of a source that is sent by day: a day without lines has one
+// sequence under every mapping version, so the version stands before it.
+func DayID(source string, dataset focus.Dataset, scope []string, mappingVersion uint64, seq []uint64) string {
 	return idOf([]any{source, string(dataset), scope, strconv.FormatUint(mappingVersion, 10), seqText(seq)})
 }
 

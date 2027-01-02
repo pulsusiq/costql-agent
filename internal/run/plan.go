@@ -61,9 +61,9 @@ func Plan(found provider.Found, st *state.Source, p provider.Provider, now time.
 		from = max(from, beside(st.ReportedTo, 1))
 	}
 	for day, last := from, lastDay(st, now); day <= last; day = beside(day, 1) {
-		for _, scope := range p.Bills(day) {
-			if !changed[scope.String()] {
-				items = append(items, Item{provider.Change{Scope: scope, Day: day}})
+		for _, change := range p.Bills(day) {
+			if !changed[change.Scope.String()] {
+				items = append(items, Item{change})
 			}
 		}
 	}

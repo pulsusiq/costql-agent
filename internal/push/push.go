@@ -110,8 +110,8 @@ type Delivery struct {
 	ContentHash  string
 	Totals       map[string]focus.Totals
 	Parts        *parquet.Spooled
-	// Respool writes the parts again at another size. Its error can be an Ended; any other is this machine's.
-	Respool func(ctx context.Context, rowsPerPart uint64) (*parquet.Spooled, error)
+	// Respool reads the source again and writes its parts at another size. Its error can be an Ended; any other is this machine's.
+	Respool func(ctx context.Context, rowsPerPart uint64) (parts *parquet.Spooled, contentHash string, err error)
 }
 
 // Ended is a Respool that could not read its source: how the delivery ends, and why.
@@ -127,7 +127,7 @@ func (d *Delivery) ID() string {
 	if d.ValidateOnly {
 		return ValidationID(d.Source, d.Dataset, d.Scope, d.Sequence, d.Manifest.SHA256, d.ContentHash)
 	}
-	return ProductionID(d.Source, d.Dataset, d.Scope, d.Manifest.MappingVersion, d.Sequence)
+	return DayID(d.Source, d.Dataset, d.Scope, d.Manifest.MappingVersion, d.Sequence)
 }
 
 // request is one request of a push and the answers that it acts on.

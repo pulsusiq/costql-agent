@@ -135,7 +135,7 @@ func TestSettings(t *testing.T) {
 func TestManifest(t *testing.T) {
 	f := newFixture(t, "2026-12-30")
 	m := f.google.Manifest()
-	if !bytes.Equal(m.Bytes, pulsustest.GoogleManifest) || m.MappingVersion != MappingVersion {
+	if !bytes.Equal(m.Bytes, pulsustest.GoogleManifest) || m.MappingVersion != 1 {
 		t.Errorf("manifest %d: %s", m.MappingVersion, m.Bytes)
 	}
 }

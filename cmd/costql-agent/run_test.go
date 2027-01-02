@@ -94,7 +94,7 @@ func TestRunOnce(t *testing.T) {
 	if !strings.Contains(first.stderr, "2026-12-29") {
 		t.Errorf("29 December is not in the log: %s", first.stderr)
 	}
-	state := `{"version":2,"sources":{"gcp-a":{"mapping_version":1,"start_day":"2026-12-30","export_table":"` + gcptest.Table + `",` +
+	state := `{"version":2,"sources":{"gcp-a":{"pulsusdb":{"url":"` + f.url + `","tenant":"acme"},"mapping_version":1,"start_day":"2026-12-30","export_table":"` + gcptest.Table + `",` +
 		`"watermark":1798864512329528,"published_from":"2026-12-30","reported_to":"2027-01-02","newest_day":"2027-01-02","newest_export_us":1798864512329528,"done":{},"blocked":null}}}` + "\n"
 	for _, what := range []string{"the first run", "a second run", "a third run"} {
 		if what != "the first run" {

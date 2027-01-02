@@ -236,7 +236,7 @@ func (p *pushRun) create(ctx context.Context) (importView, error) {
 func (p *pushRun) receive(ctx context.Context, im importView) (importView, error) {
 	d := p.d
 	if im.RowsPerPart != 0 && im.RowsPerPart != d.Parts.RowsPerPart && d.RowCount > 0 {
-		parts, err := d.Respool(ctx, im.RowsPerPart)
+		parts, _, err := d.Respool(ctx, im.RowsPerPart)
 		if err != nil {
 			return importView{}, local(err)
 		}

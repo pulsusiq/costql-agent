@@ -51,10 +51,10 @@ func billsOn(day string) []string {
 }
 
 // Bills are the scopes that run on a UTC day.
-func (g *google) Bills(day string) []provider.ScopeKey {
-	var scopes []provider.ScopeKey
+func (g *google) Bills(day string) []provider.Change {
+	var scopes []provider.Change
 	for _, bill := range billsOn(day) {
-		scopes = append(scopes, provider.ScopeKey{Parts: []string{g.settings.BillingAccount, bill, day}})
+		scopes = append(scopes, provider.Change{Scope: provider.ScopeKey{Parts: []string{g.settings.BillingAccount, bill, day}}, Day: day, Bill: bill})
 	}
 	return scopes
 }

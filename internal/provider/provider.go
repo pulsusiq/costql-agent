@@ -49,6 +49,7 @@ type Totals map[string]dec.D
 type Change struct {
 	Scope        ScopeKey
 	Day          string // the usage day, YYYY-MM-DD, UTC
+	Bill         string // the bill that the scope is on
 	LatestExport int64  // microseconds
 	After        int64  // new means exported after this; microseconds
 	NewLines     uint64 // how many are new; a read that gives fewer has lost some
@@ -114,12 +115,13 @@ func (e *Error) Error() string { return e.Text }
 // Provider is one cloud provider's reading of its billing export.
 type Provider interface {
 	Manifest() manifest.Manifest
-	Columns() []focus.Column     // of every row, in byte order of name
-	Start() Start                // the configured start and the export it reads
-	Bills(day string) []ScopeKey // the scopes that run on a UTC day, oldest bill first
-	EmptySequence() Sequence     // of a day without lines
-	Sends(change Change) bool    // false: it lies before the start
+	Columns() []focus.Column   // of every row, in byte order of name
+	Start() Start              // the configured start and the export it reads
+	Bills(day string) []Change // the scopes that run on a UTC day, oldest bill first, without lines
+	EmptySequence() Sequence   // of a day without lines
+	Sends(change Change) bool  // false: it lies before the start
 	Changed(ctx context.Context, runStart time.Time, since *int64) (Found, error)
+	Newest(ctx context.Context) (int64, error) // the newest export time of any line, on whatever bill; microseconds, 0 without a line
 	// Read gives the changes' lines up to until, in the order given; the same arguments give the same rows.
 	Read(ctx context.Context, changes []Change, until int64, emit func(Delivery) error) error
 	EffectiveIsBilled() bool // false: the export spreads purchases over months, and V2 is not checked

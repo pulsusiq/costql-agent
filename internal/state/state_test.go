@@ -14,10 +14,10 @@ import (
 )
 
 // example is design §5.3's file.
-const example = `{"version":2,"sources":{"gcp-a":{"mapping_version":1,"start_day":"2026-12-30","export_table":"p.billing.gcp_billing_export_resource_v1_A",` +
+const example = `{"version":2,"sources":{"gcp-a":{"pulsusdb":{"url":"https://pulsus.example.internal","tenant":"acme"},"mapping_version":1,"start_day":"2026-12-30","export_table":"p.billing.gcp_billing_export_resource_v1_A",` +
 	`"watermark":null,"published_from":"2026-12-30","reported_to":"2026-12-31","newest_day":"2027-01-01","newest_export_us":1798864512329526,` +
 	`"done":{"A|202612|2026-12-30":1798864512329524,"A|202612|2026-12-31":0,"A|202612|2027-01-01":1798864512329525},` +
-	`"blocked":{"scope":"A|202701|2027-01-01","export_time_us":1798864512329526,"reason":"checks"}}}}` + "\n"
+	`"blocked":{"scope":"A|202701|2027-01-01","day":"2027-01-01","bill":"202701","export_time_us":1798864512329526,"reason":"checks"}}}}` + "\n"
 
 func read(t *testing.T, path string) string {
 	t.Helper()
@@ -40,6 +40,9 @@ func TestFile(t *testing.T) {
 	}
 	if err := file.Save("gcp-a", source); err != nil || read(t, path) != example {
 		t.Errorf("%v, written\n%s", err, read(t, path))
+	}
+	if info, err := os.Stat(path); err != nil || info.Mode().Perm()&0o077 != 0 {
+		t.Errorf("others can read the file: %v %v", info.Mode(), err)
 	}
 	source.Done["x"] = 1
 	if len(file.Source("gcp-a").Done) != 3 {
@@ -91,12 +94,15 @@ func TestWriteFailsHalfWay(t *testing.T) {
 
 func TestAdopt(t *testing.T) {
 	watermark := int64(5)
-	published := Source{MappingVersion: 1, StartDay: "2026-12-10", ExportTable: "p.d.one", Watermark: &watermark, PublishedFrom: "2026-12-10",
+	here, there := PulsusDB{"https://one", "acme"}, PulsusDB{"https://one", "other"}
+	published := Source{PulsusDB: here, MappingVersion: 1, StartDay: "2026-12-10", ExportTable: "p.d.one", Watermark: &watermark, PublishedFrom: "2026-12-10",
 		ReportedTo: "2026-12-20", NewestDay: "2026-12-20", NewestExportUS: 5, Done: map[string]int64{"A|202612|2026-12-10": 1}, Blocked: &Blocked{Scope: "x"}}
 	emptied := func(version uint64, startDay string) Source {
-		return Source{MappingVersion: version, StartDay: startDay, ExportTable: "p.d.one", PublishedFrom: "2026-12-10", Done: map[string]int64{}}
+		return Source{PulsusDB: here, MappingVersion: version, StartDay: startDay, ExportTable: "p.d.one", PublishedFrom: "2026-12-10", Done: map[string]int64{}}
 	}
-	unpublished := Source{MappingVersion: 1, StartDay: "2026-12-10", ExportTable: "p.d.one", Done: map[string]int64{}}
+	unpublished := Source{PulsusDB: here, MappingVersion: 1, StartDay: "2026-12-10", ExportTable: "p.d.one", Done: map[string]int64{}}
+	elsewhere := unpublished
+	elsewhere.PulsusDB = there
 	later := unpublished
 	later.StartDay = "2026-12-12"
 	for _, c := range []struct {
@@ -117,12 +123,17 @@ func TestAdopt(t *testing.T) {
 			"export_table has changed: copy the old table's partitions into the new one, then move the state file away"},
 	} {
 		got := c.from
-		err := got.Adopt(c.start, c.version)
+		err := got.Adopt(here, c.start, c.version)
 		if (err == nil) != (c.refusal == "") || err != nil && !strings.Contains(err.Error(), c.refusal) {
 			t.Errorf("%s: %v", c.name, err)
 		}
 		if !reflect.DeepEqual(got, c.want) {
 			t.Errorf("%s: %+v, want %+v", c.name, got, c.want)
 		}
+	}
+	// Another tenant has nothing of the source, whatever the first one's state says.
+	got := published
+	if err := got.Adopt(there, provider.Start{Day: "2026-12-10", Export: "p.d.one"}, 1); err != nil || !reflect.DeepEqual(got, elsewhere) {
+		t.Errorf("another tenant: %v %+v", err, got)
 	}
 }

@@ -32,8 +32,8 @@ const (
 	tenant  = "acme"
 	src     = "gcp-main"
 	push5   = "../../testdata/push5.csv"
-	idD02   = "6dd3607436dfd3c38a2390deae8af4527499201f0ee7c958253fe347e666c714"
-	idD01   = "a60fe4dbcb4eb71293b6533e9039a13d14f0835dceb81ec78be57b1eddd029df"
+	idD02   = "3eebbf68f4876d22ef9499b16d159ab54851af0b7d8ba0a70dffd5fa1dcc1687"
+	idD01   = "f493d2ef2bde3c66161da74ca3f401c55c69fe23f5da4a769de9fe41ca2354f2"
 	hash5   = "d28c0d1e00365aa537527fd3a7caaff51ae5fc951ec76186927f7dbb71a0a84e"
 	totals5 = `{"USD":{"billed":"11.691500000000","effective":"18.891500000000"}}`
 )
@@ -149,9 +149,9 @@ func (e *env) delivery(path string, r uint64, seq []uint64, m manifest.Manifest)
 	sp, sum := spool(e.t, parquet.OS, path, r)
 	return &Delivery{Source: src, Dataset: focus.CostAndUsage, Scope: scope, Sequence: seq, Manifest: m,
 		RowCount: sum.Rows(), ContentHash: sum.ContentHash(), Totals: sum.Totals(), Parts: sp,
-		Respool: func(_ context.Context, n uint64) (*parquet.Spooled, error) {
-			sp, _ := spool(e.t, parquet.OS, path, n)
-			return sp, nil
+		Respool: func(_ context.Context, n uint64) (*parquet.Spooled, string, error) {
+			sp, sum := spool(e.t, parquet.OS, path, n)
+			return sp, sum.ContentHash(), nil
 		}}
 }
 
@@ -686,6 +686,11 @@ func TestAnswers(t *testing.T) {
 			e.registerRaw(e.m1)
 			e.rawUpload(e.delivery("../../testdata/v122.csv", 2, nil, e.m1), idD02, 1, seqD02, false)
 		}, want: refusal, kind: Failed, reason: "sequence_conflict", noID: true},
+		{name: "no lines over an import of its ID that has some", empty: true, seq: []uint64{0, 0, 0}, before: func(e *env, _ *Delivery) {
+			e.registerRaw(e.m1)
+			e.rawUpload(e.delivery("../../testdata/v122.csv", 2, nil, e.m1), ProductionID(src, focus.CostAndUsage, scope, []uint64{0, 0, 0}), 1, []uint64{0, 0, 0}, false)
+		}, want: refusal, kind: Failed, reason: "sequence_conflict", noID: true},
+		{name: "create 409 without an import", before: registered, knobs: inject("POST", creates, 0, 409, "conflict"), want: refusal, kind: Refused, reason: "http_409", noID: true},
 		{name: "a lower sequence under an old version", before: registered, knobs: inject("POST", creates, 0, 409,
 			`{"import_id":"imp-9","state":"quarantined","rows_per_part":2,"parts_held":[],"reason":"stale_sequence","active_sequence":[1,1,1]}`),
 			want: refusal, kind: Refused, reason: "stale_sequence"},
@@ -1370,7 +1375,9 @@ func TestLocalErrors(t *testing.T) {
 		e.raw("POST", creates, []byte(body))
 		e.skip()
 		d := e.delivery(push5, 2, seqD02, e.m1)
-		d.Respool = func(context.Context, uint64) (*parquet.Spooled, error) { return nil, fmt.Errorf("respool refused") }
+		d.Respool = func(context.Context, uint64) (*parquet.Spooled, string, error) {
+			return nil, "", fmt.Errorf("respool refused")
+		}
 		o, log := e.run(e.client(), d)
 		check(t, e, o)
 		eq(t, "requests", log, []string{L("PUT", man(1), 200), L("POST", creates, 200)})
@@ -1431,7 +1438,13 @@ func TestRespool(t *testing.T) {
 	}
 	_ = one
 	e.skip()
-	o, log := e.run(e.client(), e.delivery(push5, 2, seqD02, e.m1))
+	// The file has other lines by now.
+	changed := e.delivery(push5, 2, seqD02, e.m1)
+	changed.Respool = e.delivery("../../testdata/im.csv", 2, seqD02, e.m1).Respool
+	o, log := e.run(e.client(), changed)
+	wantOutcome(t, o, Error, 3)
+	eq(t, "changed", log, []string{L("PUT", man(1), 200), L("POST", creates, 200)})
+	o, log = e.run(e.client(), e.delivery(push5, 2, seqD02, e.m1))
 	wantOutcome(t, o, Published, 0)
 	want := []string{L("PUT", man(1), 200), L("POST", creates, 200)}
 	for n := 1; n <= 5; n++ {

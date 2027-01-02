@@ -50,8 +50,9 @@ type Knobs struct {
 	PageLines  int // lines a page; 0: 2,000
 	Incomplete int // answers without jobComplete before the first page; -1: for ever
 	Inject     []Inject
-	DropColumn string // a column that the answers lack
-	Reverse    bool   // the columns in another order
+	DropColumn string            // a column that the answers lack
+	Reverse    bool              // the columns in another order
+	Types      map[string]string // columns that are of another type than they should be
 	Before     func(Request)
 }
 
@@ -308,7 +309,7 @@ func (s *Server) page(w http.ResponseWriter, held *job, from int) {
 	}
 	schema := []map[string]string{}
 	for _, i := range order {
-		schema = append(schema, map[string]string{"name": held.columns[i], "type": "STRING", "mode": "NULLABLE"})
+		schema = append(schema, map[string]string{"name": held.columns[i], "type": cmp.Or(s.knobs.Types[held.columns[i]], typeOf(held.columns[i])), "mode": "NULLABLE"})
 	}
 	answer["schema"] = map[string]any{"fields": schema}
 	size := cmp.Or(s.knobs.PageLines, pageLines)
@@ -328,6 +329,14 @@ func (s *Server) page(w http.ResponseWriter, held *job, from int) {
 		answer["pageToken"] = strconv.Itoa(to)
 	}
 	s.encode(w, answer)
+}
+
+// typeOf is the type that the statements give a column.
+func typeOf(column string) string {
+	if strings.HasSuffix(column, "_us") || column == "new_lines" || column == "other_accounts" {
+		return "INTEGER"
+	}
+	return "STRING"
 }
 
 func (s *Server) encode(w http.ResponseWriter, answer map[string]any) {

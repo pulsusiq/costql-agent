@@ -101,20 +101,24 @@ func (g *google) Changed(ctx context.Context, runStart time.Time, since *int64) 
 			return err
 		}
 		scope := scopeOf(row)
-		found.Changes = append(found.Changes, provider.Change{Scope: scope, Day: scope.Day(), LatestExport: latest, After: after, NewLines: uint64(lines)}) //nolint:gosec // a count
+		found.Changes = append(found.Changes, provider.Change{Scope: scope, Day: scope.Day(), Bill: scope.Bill(), LatestExport: latest, After: after, NewLines: uint64(lines)}) //nolint:gosec // a count
 		found.Until = max(found.Until, latest)
 		return nil
 	})
 	return found, err
 }
 
+// Newest is the newest export time of the whole table.
+func (g *google) Newest(context.Context) (int64, error) { return 0, nil }
+
 // Check asks Google about the two statements of a run without running them, and
 // then where the export begins.
 func (g *google) Check(ctx context.Context) (provider.Report, error) {
 	now := g.bigquery.clock.Now()
 	first := make([]provider.Change, 0, 2)
-	for _, scope := range g.Bills(g.settings.StartDay) {
-		first = append(first, provider.Change{Scope: scope, Day: scope.Day(), LatestExport: now.UnixMicro()})
+	for _, change := range g.Bills(g.settings.StartDay) {
+		change.LatestExport = now.UnixMicro()
+		first = append(first, change)
 	}
 	report := provider.Report{StartDay: g.settings.StartDay}
 	for _, statement := range []struct {

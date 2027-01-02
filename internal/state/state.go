@@ -23,12 +23,21 @@ const fileVersion = 2
 // Blocked is the day that a source stops in front of.
 type Blocked struct {
 	Scope        string `json:"scope"`
+	Day          string `json:"day"`
+	Bill         string `json:"bill"`
 	ExportTimeUS int64  `json:"export_time_us"`
 	Reason       string `json:"reason"`
 }
 
+// PulsusDB is where a source is sent: an address and a tenant there.
+type PulsusDB struct {
+	URL    string `json:"url"`
+	Tenant string `json:"tenant"`
+}
+
 // Source is one source's state.
 type Source struct {
+	PulsusDB       PulsusDB         `json:"pulsusdb"`
 	MappingVersion uint64           `json:"mapping_version"`
 	StartDay       string           `json:"start_day"`
 	ExportTable    string           `json:"export_table"`
@@ -150,7 +159,7 @@ func write(fs parquet.FS, path string, text []byte) (err error) {
 var ErrExport = errors.New("export_table has changed: copy the old table's partitions into the new one, then move the state file away")
 
 // Adopt empties, keeps or refuses the state for what the configuration says now.
-func (s *Source) Adopt(start provider.Start, mappingVersion uint64) error {
+func (s *Source) Adopt(_ PulsusDB, start provider.Start, mappingVersion uint64) error {
 	switch {
 	case s.ExportTable != "" && s.ExportTable != start.Export:
 		return ErrExport

@@ -67,7 +67,7 @@ func (r *Runner) Once(ctx context.Context, id string, p provider.Provider) Resul
 func (o *once) run(ctx context.Context) error {
 	started := o.Clock.Now()
 	registered := o.provider.Manifest()
-	if err := o.state.Adopt(o.provider.Start(), registered.MappingVersion); err != nil {
+	if err := o.state.Adopt(state.PulsusDB{}, o.provider.Start(), registered.MappingVersion); err != nil {
 		return &ending{kind: Refused, reason: err.Error()}
 	}
 	if outcome, ok := o.Push.Register(ctx, o.result.Source, registered); !ok {
@@ -210,9 +210,9 @@ func (o *once) prepare(ctx context.Context, dir string, item Item, d provider.De
 	}
 	prepared := &push.Delivery{Source: o.result.Source, Dataset: d.Dataset, Scope: d.Scope.Parts, Sequence: end.Sequence, SourceReadAt: o.found.ReadAt,
 		Manifest: o.provider.Manifest(), RowCount: summary.Rows(), ContentHash: summary.ContentHash(), Totals: summary.Totals(), Parts: parts}
-	prepared.Respool = func(ctx context.Context, rowsPerPart uint64) (again *parquet.Spooled, err error) {
+	prepared.Respool = func(ctx context.Context, rowsPerPart uint64) (again *parquet.Spooled, contentHash string, err error) {
 		if err := prepared.Parts.Remove(); err != nil {
-			return nil, err
+			return nil, "", err
 		}
 		err = o.provider.Read(ctx, []provider.Change{item.Change}, o.found.Until, func(d provider.Delivery) (err error) {
 			again, _, err = o.spool(ctx, dir, rowsPerPart, d)
@@ -220,12 +220,12 @@ func (o *once) prepare(ctx context.Context, dir string, item Item, d provider.De
 		})
 		var unread *provider.Error
 		if errors.As(err, &unread) {
-			return nil, &push.Ended{Kind: pushKinds[unread.Kind], Reason: unread.Text}
+			return nil, "", &push.Ended{Kind: pushKinds[unread.Kind], Reason: unread.Text}
 		}
 		if err == nil && again == nil {
 			err = errOrder
 		}
-		return again, err
+		return again, "", err
 	}
 	return prepared, nil
 }

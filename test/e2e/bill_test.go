@@ -223,7 +223,7 @@ func TestExample(t *testing.T) {
 	faulty := func(p provider.Provider) provider.Provider {
 		category = slices.IndexFunc(p.Columns(), func(c focus.Column) bool { return c.Name == "ServiceCategory" })
 		return providertest.Wrapped{Provider: p, Row: func(scope provider.ScopeKey, number int, row focus.Row) {
-			if scope.Bill() == "202701" && number == 2 {
+			if scope.Parts[1] == "202701" && number == 2 {
 				row[category] = focus.Value{Null: true}
 			}
 		}}

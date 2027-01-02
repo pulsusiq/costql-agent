@@ -121,16 +121,17 @@ func pushed(ctx context.Context, args []string, e env, log *slog.Logger) push.Ou
 	}
 	d := &push.Delivery{Source: *source, Dataset: focus.CostAndUsage, Scope: list(*scopeFlag), Sequence: seq, SourceReadAt: readAt, Manifest: man,
 		ValidateOnly: *validateOnly, RowCount: sum.Rows(), ContentHash: sum.ContentHash(), Totals: sum.Totals(), Parts: sp}
-	d.Respool = func(ctx context.Context, rowsPerPart uint64) (out *parquet.Spooled, err error) {
+	d.Respool = func(ctx context.Context, rowsPerPart uint64) (out *parquet.Spooled, contentHash string, err error) {
 		if err := d.Parts.Remove(); err != nil {
-			return nil, err
+			return nil, "", err
 		}
 		rd, err := e.open(path)
 		if err != nil {
-			return nil, err
+			return nil, "", err
 		}
 		defer closing.Into(&err, rd)
-		return parquet.Spool(ctx, e.fs, dir, rd.Columns(), rowsPerPart, rd.Next, focus.NewSummary(rd.Columns()))
+		out, err = parquet.Spool(ctx, e.fs, dir, rd.Columns(), rowsPerPart, rd.Next, focus.NewSummary(rd.Columns()))
+		return out, "", err
 	}
 	client := newClient(cfg, e, log)
 	if !*validateOnly {

@@ -15,11 +15,11 @@ func TestBills(t *testing.T) {
 		"2026-11-01": "202610 202611", "2026-11-02": "202611", "2026-12-01": "202611 202612", "2026-11-30": "202611",
 	} {
 		var bills []string
-		for _, scope := range f.google.Bills(day) {
-			if scope.Parts[0] != gcptest.Account || scope.Day() != day {
-				t.Errorf("%s: scope %v", day, scope)
+		for _, change := range f.google.Bills(day) {
+			if change.Scope.String() != gcptest.Account+"|"+change.Bill+"|"+day || change.Day != day {
+				t.Errorf("%s: %+v", day, change)
 			}
-			bills = append(bills, scope.Bill())
+			bills = append(bills, change.Bill)
 		}
 		if got := strings.Join(bills, " "); got != want {
 			t.Errorf("%s: bills %q, want %q", day, got, want)
@@ -57,7 +57,7 @@ func TestSends(t *testing.T) {
 		{"2026-11-10", "2026-11-10", "202611", true},
 	} {
 		f := newFixture(t, c.start)
-		change := provider.Change{Scope: provider.ScopeKey{Parts: []string{gcptest.Account, c.bill, c.day}}, Day: c.day}
+		change := provider.Change{Scope: provider.ScopeKey{Parts: []string{gcptest.Account, c.bill, c.day}}, Day: c.day, Bill: c.bill}
 		if got := f.google.Sends(change); got != c.want {
 			t.Errorf("start %s: %s on %s sent %v, want %v", c.start, c.day, c.bill, got, c.want)
 		}

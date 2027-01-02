@@ -93,7 +93,7 @@ func converted(t *testing.T, lines []cells) []cells {
 	for _, line := range lines {
 		scope := scopeOf(record{placesOf([]string{"billing_account_id", "invoice_month", "usage_day"}), []*string{line["billing_account_id"], line["invoice_month"], line["usage_day"]}})
 		if len(changes) == 0 || changes[len(changes)-1].Scope.String() != scope.String() {
-			changes = append(changes, provider.Change{Scope: scope, Day: scope.Day()})
+			changes = append(changes, provider.Change{Scope: scope, Day: *line["usage_day"], Bill: *line["invoice_month"]})
 		}
 	}
 	r := &reading{log: slog.New(slog.DiscardHandler), unknown: unknowns{}}
@@ -211,6 +211,19 @@ func TestPricing(t *testing.T) {
 			if got := text(rows[0][name]); got != want {
 				t.Errorf("%s: %s %s, want %s", c.name, name, got, want)
 			}
+		}
+	}
+}
+
+// TestInvoiceAdjustments: what an adjustment is, its type says, also where Google books it on the invoice itself.
+func TestInvoiceAdjustments(t *testing.T) {
+	invoice, correction := "Invoice", "PRICE_CORRECTION"
+	adjusted := readGolden(t, "G23").Lines
+	lines := []cells{adjusted[0], adjusted[1], over(adjusted[0], cells{"adjustment_type": &correction})}
+	for at, want := range []string{"Credit", "Adjustment", "Adjustment"} {
+		row := converted(t, []cells{over(lines[at], cells{"service_description": &invoice})})[0]
+		if got := text(row["ChargeCategory"]); got != want {
+			t.Errorf("%s: %s, want %s", text(lines[at]["adjustment_type"]), got, want)
 		}
 	}
 }

@@ -15,7 +15,7 @@ import (
 // byDay is the order that a run reads in.
 func byDay(changes []provider.Change) []provider.Change {
 	slices.SortFunc(changes, func(one, other provider.Change) int {
-		return strings.Compare(one.Day+one.Scope.Bill(), other.Day+other.Scope.Bill())
+		return strings.Compare(one.Day+one.Bill, other.Day+other.Bill)
 	})
 	return changes
 }
@@ -26,12 +26,12 @@ func TestSequences(t *testing.T) {
 	line := gcptest.Charge("2026-11-15T10:00", "202611", "1", gcptest.At("2026-11-15T10:00").UnixMicro())
 	f.export.Add(line, line.With(gcptest.Line{"resource_name": "b"}))
 	all := f.readAll()
-	if len(all) != 1 || !slices.Equal(all[0].end.Sequence, provider.Sequence{MappingVersion, 1794736800000000, 2}) {
+	if len(all) != 1 || !slices.Equal(all[0].end.Sequence, provider.Sequence{1, 1794736800000000, 2}) {
 		t.Fatalf("first %+v", all)
 	}
 	f.export.Add(gcptest.Charge("2026-11-15T10:00", "202611", "2", gcptest.At("2026-11-15T16:00").UnixMicro()))
 	all = f.readAll()
-	if got := all[0].end.Sequence; !slices.Equal(got, provider.Sequence{MappingVersion, 1794758400000000, 3}) {
+	if got := all[0].end.Sequence; !slices.Equal(got, provider.Sequence{1, 1794758400000000, 3}) {
 		t.Errorf("with a later line %v", got)
 	}
 	if got := all[0].end.Source["USD"].String(); got != "4.000000000000" {
@@ -86,6 +86,16 @@ func TestBatches(t *testing.T) {
 	}
 	if first, second := batch(changes), batch(changes[2:]); first != 2 || second != 1 {
 		t.Errorf("many lines: batches of %d and %d", first, second)
+	}
+}
+
+// TestMappingVersion: the manifest's version is the one that the sequences begin with.
+func TestMappingVersion(t *testing.T) {
+	f := newFixture(t, "2026-12-02")
+	f.export.Add(hours(1, 1)...)
+	f.google.(*google).manifest.MappingVersion = 7
+	if got := f.readAll()[0].end.Sequence[0]; got != 7 {
+		t.Errorf("version %d", got)
 	}
 }
 

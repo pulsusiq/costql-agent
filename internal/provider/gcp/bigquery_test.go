@@ -2,6 +2,11 @@ package gcp
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -14,6 +19,7 @@ import (
 	"github.com/pulsusiq/costql-agent/internal/gcptest"
 	"github.com/pulsusiq/costql-agent/internal/provider"
 	"github.com/pulsusiq/costql-agent/internal/provider/gcp/statements"
+	"github.com/pulsusiq/costql-agent/internal/testfs"
 )
 
 // hours are n charges of 2 December and later, an hour each, n of them on a day.
@@ -87,6 +93,8 @@ func TestGoogleRefuses(t *testing.T) {
 			provider.Error{Kind: provider.Retryable, Text: "changed.sql: 429 rateLimitExceeded"}},
 		{"a column is missing", gcptest.Knobs{DropColumn: "usage_day"}, 1,
 			provider.Error{Kind: provider.Refused, Text: "changed.sql: no column usage_day"}},
+		{"a column of another type", gcptest.Knobs{Types: map[string]string{"invoice_month": "INTEGER"}}, 1,
+			provider.Error{Kind: provider.Refused, Text: "changed.sql: column invoice_month is INTEGER, not STRING"}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			f := newFixture(t, "2026-12-02")
@@ -122,6 +130,32 @@ func TestNoLogin(t *testing.T) {
 	}
 	if strings.Contains(f.logs.String(), "none.json") {
 		t.Errorf("the credential's path is logged: %s", f.logs)
+	}
+}
+
+// TestLoginRedirect: what a login is asked with goes to no other address.
+func TestLoginRedirect(t *testing.T) {
+	requests := 0
+	second := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { requests++ }))
+	defer second.Close()
+	first := httptest.NewServer(http.RedirectHandler(second.URL, http.StatusTemporaryRedirect))
+	defer first.Close()
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkcs8, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	credentials, err := json.Marshal(map[string]string{"type": "service_account", "client_email": "agent@billing-project.example", "token_uri": first.URL,
+		"private_key": string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: pkcs8}))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", testfs.Write(t, t.TempDir(), "login.json", credentials))
+	if _, err := googleLogin()(t.Context()); err == nil || requests != 0 {
+		t.Errorf("%v, %d requests to the second server", err, requests)
 	}
 }
 
@@ -185,6 +219,10 @@ func TestCheck(t *testing.T) {
 	}
 	if want := []string{"changed.sql true", "read.sql true", "first.sql false"}; !slices.Equal(order, want) {
 		t.Errorf("requests %v, want %v", order, want)
+	}
+	f.export.SetKnobs(gcptest.Knobs{Types: map[string]string{"service_description": "INTEGER"}})
+	if _, err = f.google.Check(t.Context()); err == nil || err.Error() != "read.sql: column service_description is INTEGER, not STRING" {
+		t.Errorf("a service by number: %v", err)
 	}
 	f.export.SetKnobs(gcptest.Knobs{Inject: []gcptest.Inject{{Statement: statements.Changed, Status: 400, Body: gcptest.Refusal(400, "invalidQuery", "Unrecognized name: export_time")}}})
 	_, err = f.google.Check(t.Context())

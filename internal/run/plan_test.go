@@ -32,7 +32,7 @@ func google(t *testing.T, startDay string) provider.Provider {
 // change is a day and bill with lines, as "2026-12-30 202612".
 func change(text string, exported time.Time) provider.Change {
 	day, bill, _ := strings.Cut(text, " ")
-	return provider.Change{Scope: provider.ScopeKey{Parts: []string{gcptest.Account, bill, day}}, Day: day, LatestExport: exported.UnixMicro(), NewLines: 1}
+	return provider.Change{Scope: provider.ScopeKey{Parts: []string{gcptest.Account, bill, day}}, Day: day, Bill: bill, LatestExport: exported.UnixMicro(), NewLines: 1}
 }
 
 func found(exported time.Time, days ...string) provider.Found {
@@ -52,7 +52,7 @@ func listed(list List) []string {
 		if item.LatestExport > 0 {
 			mark = "+"
 		}
-		out = append(out, mark+item.Day+" "+item.Scope.Bill())
+		out = append(out, mark+item.Day+" "+item.Bill)
 	}
 	if list.Stop != nil {
 		out = append(out, "stop "+list.Stop.Scope)
