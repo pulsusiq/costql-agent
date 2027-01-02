@@ -306,12 +306,12 @@ func TestIdleAccount(t *testing.T) {
 	}
 }
 
-// stopAfter cancels a run at PulsusDB's request number n.
+// stopAfter cancels a run at PulsusDB's request number n, whose answer is lost.
 func (f *fixture) stopAfter(n int) run.Result {
 	ctx, cancel := context.WithCancel(f.t.Context())
 	defer cancel()
 	count := 0
-	f.pulsus.SetKnobs(pulsustest.Knobs{After: func(pulsustest.Request) {
+	f.pulsus.SetKnobs(pulsustest.Knobs{Drop: []int{len(f.pulsus.Log()) + n}, After: func(pulsustest.Request) {
 		if count++; count == n {
 			cancel()
 		}

@@ -397,7 +397,7 @@ func TestInterruption(t *testing.T) {
 			wantOutcome(t, first(e.run(c, e.delivery(push5, 2, seqD01, e.m1))), Published, 0)
 			ctx, cancel := context.WithCancel(context.Background())
 			base := len(e.st.Log())
-			e.st.SetKnobs(pulsustest.Knobs{HoldAt: r.hold, After: func(q pulsustest.Request) {
+			e.st.SetKnobs(pulsustest.Knobs{HoldAt: r.hold, Drop: []int{base + r.cancelAt}, After: func(q pulsustest.Request) {
 				if q.N-base == r.cancelAt {
 					cancel()
 				}
