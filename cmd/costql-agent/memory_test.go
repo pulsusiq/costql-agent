@@ -12,8 +12,10 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/pulsusiq/costql-agent/internal/focus"
+	"github.com/pulsusiq/costql-agent/internal/gcptest"
 	"github.com/pulsusiq/costql-agent/internal/parquet"
 	"github.com/pulsusiq/costql-agent/internal/pulsustest"
 	"github.com/pulsusiq/costql-agent/internal/push"
@@ -216,7 +218,7 @@ func TestPushMemoryFlat(t *testing.T) {
 	f.cfg = defaultCfg
 	fails := make([]pulsustest.Failure, 2000000)
 	for i := range fails {
-		fails[i] = pulsustest.Failure{RowOrdinal: uint64(i + 1), Column: "BilledCost", Check: "non_null"}
+		fails[i] = pulsustest.Failure{RowOrdinal: uint64(i + 1), Column: "BilledCost", Check: "not_null"}
 	}
 	failed, out := run(50000, pulsustest.Knobs{Failures: fails}, "1,5,50000")
 	if !strings.HasPrefix(out, `{"outcome":"failed"`) || !strings.Contains(out, `"failures_total":2000000`) {
@@ -248,5 +250,27 @@ func TestPushMemoryFlat(t *testing.T) {
 				t.Errorf("sparse: sent %s, %d bytes allocated", sent, allocs)
 			}
 		}
+	}
+}
+
+// TestRunMemoryFlat: a day of 50,000 lines, read from Google's pages, stays under what push is held to.
+func TestRunMemoryFlat(t *testing.T) {
+	const lines = 50_000
+	f := newBillFixture(t, "2026-12-30", false)
+	line := gcptest.GK()[0].With(gcptest.Line{"invoice_month": "202612", "export_us": strconv.FormatInt(gcptest.FirstBillNewest, 10)})
+	all := make([]gcptest.Line, lines)
+	for i := range all {
+		start := gcptest.At("2026-12-30T00:00").Add(time.Duration(i%24) * time.Hour)
+		all[i] = line.With(gcptest.Line{"resource_name": fmt.Sprintf("vm-%d", i), "usage_start_us": strconv.FormatInt(start.UnixMicro(), 10),
+			"usage_end_us": strconv.FormatInt(start.Add(time.Hour).UnixMicro(), 10)})
+	}
+	f.export.Add(all...)
+	hwm := filepath.Join(f.dir, "hwm")
+	cmd, out := agent(t, []string{"run", "--config", f.cfg, "--once"}, "COSTQL_AGENT_VMHWM="+hwm, "COSTQL_AGENT_GOOGLE="+f.google.URL)
+	waitExited(t, cmd)
+	kib, _ := readHWM(t, hwm)
+	t.Logf("%d lines: VmHWM %d KiB, %s", lines, kib, out)
+	if !strings.Contains(out.String(), `"result":"ok","published":1,`) || kib > 65536 {
+		t.Errorf("VmHWM %d KiB, %s", kib, out)
 	}
 }

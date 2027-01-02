@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"os/exec"
 	"strings"
@@ -15,6 +16,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pulsusiq/costql-agent/internal/clock"
+	"github.com/pulsusiq/costql-agent/internal/provider"
+	"github.com/pulsusiq/costql-agent/internal/provider/gcp"
 	"github.com/pulsusiq/costql-agent/internal/pulsustest"
 	"github.com/pulsusiq/costql-agent/internal/testfs"
 )
@@ -26,7 +30,11 @@ func init() {
 			fmt.Fprintln(os.Stderr, "COSTQL_AGENT_ARGS:", err)
 			return 1
 		}
-		code := realMain(args)
+		e := defaultEnv()
+		if address := os.Getenv("COSTQL_AGENT_GOOGLE"); address != "" {
+			e.providers = map[string]provider.Factory{"gcp": gcp.At(http.DefaultClient, address, clock.Wall)}
+		}
+		code := realMain(args, e)
 		if p := os.Getenv("COSTQL_AGENT_VMHWM"); p != "" {
 			if err := testfs.WriteFile(p, []byte(vmHWM())); err != nil {
 				fmt.Fprintln(os.Stderr, err)

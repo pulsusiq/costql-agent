@@ -1,0 +1,22 @@
+{
+ "case": "A charge without a project",
+ "like": "G01",
+ "lines": [
+  {
+   "project_id": null,
+   "project_name": null,
+   "project": "{\"id\":null,\"number\":null,\"name\":null,\"ancestry_numbers\":null,\"ancestors\":[]}",
+   "project_labels": "[]"
+  }
+ ],
+ "rows": [
+  {
+   "SubAccountId": null,
+   "SubAccountName": null,
+   "SubAccountType": null,
+   "x_Project": "{\"id\":null,\"number\":null,\"name\":null,\"ancestry_numbers\":null,\"ancestors\":[]}",
+   "x_ProjectLabels": "[]",
+   "Tags": "{\"compute.googleapis.com/cores\":\"4\",\"goog-k8s-cluster-name\":\"shop\"}"
+  }
+ ]
+}

@@ -18,6 +18,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/pulsusiq/costql-agent/internal/clock"
 	"github.com/pulsusiq/costql-agent/internal/closing"
 	"github.com/pulsusiq/costql-agent/internal/config"
 	"github.com/pulsusiq/costql-agent/internal/focus"
@@ -25,10 +26,12 @@ import (
 	"github.com/pulsusiq/costql-agent/internal/manifest"
 	"github.com/pulsusiq/costql-agent/internal/obs"
 	"github.com/pulsusiq/costql-agent/internal/parquet"
+	"github.com/pulsusiq/costql-agent/internal/provider"
+	"github.com/pulsusiq/costql-agent/internal/provider/gcp"
 	"github.com/pulsusiq/costql-agent/internal/push"
 )
 
-func main() { os.Exit(realMain(os.Args[1:])) }
+func main() { os.Exit(realMain(os.Args[1:], defaultEnv())) }
 
 // memoryLimit is the soft limit on the memory the Go runtime manages, unless
 // GOMEMLIMIT sets another. Without it the collector lets the heap reach twice
@@ -37,25 +40,26 @@ func main() { os.Exit(realMain(os.Args[1:])) }
 const memoryLimit = 32 << 20
 
 // realMain runs a command with SIGINT and SIGTERM cancelling it.
-func realMain(args []string) int {
+func realMain(args []string, e env) int {
 	if os.Getenv("GOMEMLIMIT") == "" {
 		debug.SetMemoryLimit(memoryLimit)
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	return run(ctx, args, defaultEnv())
+	return run(ctx, args, e)
 }
 
 // env is what a command reads and writes besides its arguments.
 type env struct {
 	stdout, stderr io.Writer
 	fs             parquet.FS
-	clock          push.Clock
+	clock          clock.Clock
 	open           func(path string) (focusfile.Reader, error)
+	providers      map[string]provider.Factory
 }
 
 func defaultEnv() env {
-	return env{stdout: os.Stdout, stderr: os.Stderr, fs: parquet.OS, clock: push.WallClock, open: focusfile.Open}
+	return env{stdout: os.Stdout, stderr: os.Stderr, fs: parquet.OS, clock: clock.Wall, open: focusfile.Open, providers: map[string]provider.Factory{"gcp": gcp.New}}
 }
 
 // run runs one command and returns its exit status.
@@ -173,5 +177,8 @@ func pushFile(ctx context.Context, args []string, e env, log *slog.Logger) push.
 	}
 	client := push.NewClient(push.Config{URL: cfg.PulsusDB.URL, Tenant: cfg.PulsusDB.Tenant, Username: cfg.PulsusDB.Username,
 		Password: cfg.PulsusDB.Password, PollTimeout: cfg.PollTimeout, Clock: e.clock, Log: log})
-	return client.Push(ctx, d)
+	if o, ok := client.Register(ctx, *source, man); !ok {
+		return o
+	}
+	return client.Send(ctx, d)
 }

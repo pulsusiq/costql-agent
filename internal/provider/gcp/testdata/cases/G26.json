@@ -1,0 +1,17 @@
+{
+ "case": "The last hour of November's bill",
+ "like": "G01",
+ "lines": [
+  {
+   "usage_day": "2026-12-01",
+   "usage_start_us": "1796108400000000",
+   "usage_end_us": "1796112000000000"
+  }
+ ],
+ "rows": [
+  {
+   "ChargePeriodStart": "2026-12-01T07:00:00.000000Z",
+   "ChargePeriodEnd": "2026-12-01T08:00:00.000000Z"
+  }
+ ]
+}

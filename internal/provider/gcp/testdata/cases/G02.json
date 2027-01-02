@@ -1,0 +1,30 @@
+{
+ "case": "A negotiated price",
+ "like": "G01",
+ "lines": [
+  {
+   "cost": "100",
+   "cost_at_list": "125",
+   "cost_at_effective_price_default": "100",
+   "usage_amount": "360000",
+   "pricing_amount": "100",
+   "list_price": "1.25",
+   "effective_price_default": "1"
+  }
+ ],
+ "rows": [
+  {
+   "BilledCost": "100.000000000000",
+   "EffectiveCost": "100.000000000000",
+   "PricingCurrencyEffectiveCost": "100.000000000000",
+   "ListCost": "125.000000000000",
+   "ContractedCost": "100.000000000000",
+   "ConsumedQuantity": "360000.000000000000",
+   "PricingQuantity": "100.000000000000",
+   "ListUnitPrice": "1.250000000000",
+   "PricingCurrencyListUnitPrice": "1.250000000000",
+   "ContractedUnitPrice": "1.000000000000",
+   "PricingCurrencyContractedUnitPrice": "1.000000000000"
+  }
+ ]
+}

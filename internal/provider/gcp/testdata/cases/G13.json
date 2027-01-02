@@ -1,0 +1,58 @@
+{
+ "case": "Usage that a commitment's model prices, and the commitment's fee, as version 1 has them",
+ "like": "G01",
+ "lines": [
+  {
+   "cost": "0.046868",
+   "cost_at_list": "0.065095",
+   "cost_at_effective_price_default": "0.065095",
+   "consumption_model_id": "D97B-0795-975B",
+   "consumption_model_description": "Compute Flexible CUDs 1 Year",
+   "applied_subscription_instance_id": "subscriptions/s1",
+   "list_price": "0.02",
+   "effective_price_default": "0.015",
+   "pricing_amount": "3"
+  },
+  {
+   "row_key": "key-2",
+   "cost": "0.046868",
+   "cost_at_list": "0.046868",
+   "cost_at_effective_price_default": "0.046868",
+   "credits": "[{\"type\":\"FEE_UTILIZATION_OFFSET\",\"id\":null,\"full_name\":null,\"name\":\"Offset\",\"amount\":\"-0.046868\"}]",
+   "subscription_instance_id": "subscriptions/s1",
+   "sku_description": "Commitment fee",
+   "pricing_amount": "0.5"
+  }
+ ],
+ "rows": [
+  {
+   "BilledCost": "0.046868000000",
+   "EffectiveCost": "0.046868000000",
+   "PricingCurrencyEffectiveCost": "0.046868000000",
+   "ListCost": "0.065095000000",
+   "ContractedCost": "0.065095000000",
+   "SkuPriceId": "SKU-A:0:D97B-0795-975B",
+   "x_ConsumptionModelId": "D97B-0795-975B",
+   "x_ConsumptionModelDescription": "Compute Flexible CUDs 1 Year",
+   "PricingQuantity": "3.000000000000",
+   "ListUnitPrice": "0.020000000000",
+   "PricingCurrencyListUnitPrice": "0.020000000000",
+   "ContractedUnitPrice": "0.015000000000",
+   "PricingCurrencyContractedUnitPrice": "0.015000000000"
+  },
+  {
+   "x_SourceRowId": "key-2:0",
+   "BilledCost": "0.000000000000",
+   "EffectiveCost": "0.000000000000",
+   "PricingCurrencyEffectiveCost": "0.000000000000",
+   "ListCost": "0.046868000000",
+   "ContractedCost": "0.046868000000",
+   "x_Credits": "[{\"type\":\"FEE_UTILIZATION_OFFSET\",\"id\":null,\"full_name\":null,\"name\":\"Offset\",\"amount\":\"-0.046868\"}]",
+   "x_SubscriptionInstanceId": "subscriptions/s1",
+   "ChargeDescription": "Commitment fee",
+   "PricingQuantity": "0.500000000000",
+   "ConsumedQuantity": null,
+   "ConsumedUnit": null
+  }
+ ]
+}

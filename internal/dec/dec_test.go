@@ -1,7 +1,9 @@
 package dec
 
 import (
+	"cmp"
 	"errors"
+	"math"
 	"strings"
 	"testing"
 )
@@ -97,5 +99,80 @@ func TestBytes(t *testing.T) {
 	b = d.Bytes()
 	if b[0] != 0xff || b[15] != 0x00 || b[11] != 0x2e {
 		t.Fatalf("-2 = % x", b)
+	}
+}
+
+func number(t *testing.T, text string) D {
+	t.Helper()
+	d, err := Parse(text)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return d
+}
+
+func TestFromFloat(t *testing.T) {
+	for _, c := range []struct {
+		in   float64
+		want string
+	}{
+		{0.0009765625, "0.000976562500"},
+		{0.1, "0.100000000000"},
+		{31657138786926592, "31657138786926592.000000000000"},
+		{-2.5e-13, "0.000000000000"},
+		{-1.5, "-1.500000000000"},
+	} {
+		if d, err := FromFloat(c.in); err != nil || d.String() != c.want {
+			t.Errorf("%g: %s %v, want %s", c.in, d, err, c.want)
+		}
+	}
+	for _, in := range []float64{math.NaN(), math.Inf(-1)} {
+		if _, err := FromFloat(in); !errors.Is(err, ErrSyntax) {
+			t.Errorf("%g: %v", in, err)
+		}
+	}
+	if _, err := FromFloat(1e26); !errors.Is(err, ErrRange) {
+		t.Errorf("1e26: %v", err)
+	}
+}
+
+func TestMulDivRound(t *testing.T) {
+	for _, c := range []struct{ x, a, b, want string }{
+		{"1000", "1", "150", "6.666666666667"},
+		{"1e-12", "1", "2", "0.000000000000"}, // half goes to the even neighbour
+		{"1e-12", "3", "2", "0.000000000002"},
+		{"-1e-12", "3", "2", "-0.000000000002"},
+		{"-1000", "1", "150", "-6.666666666667"},
+		{"99999999999999999999999999", "3", "3", "99999999999999999999999999.000000000000"},
+	} {
+		got, err := MulDivRound(number(t, c.x), number(t, c.a), number(t, c.b))
+		if err != nil || got.String() != c.want {
+			t.Errorf("%s·%s÷%s = %s %v, want %s", c.x, c.a, c.b, got, err, c.want)
+		}
+	}
+	if _, err := MulDivRound(number(t, "1"), number(t, "1"), D{}); err == nil {
+		t.Error("÷ 0 accepted")
+	}
+	if _, err := MulDivRound(number(t, "1e25"), number(t, "1e25"), number(t, "1")); !errors.Is(err, ErrRange) {
+		t.Errorf("1e50: %v", err)
+	}
+}
+
+func TestCompare(t *testing.T) {
+	order := []string{"-99999999999999999999999999", "-1", "-1e-12", "0", "1e-12", "1", "99999999999999999999999999"}
+	for i, one := range order {
+		for j, other := range order {
+			if got, want := number(t, one).Cmp(number(t, other)), cmp.Compare(i, j); got != want {
+				t.Errorf("%s against %s: %d, want %d", one, other, got, want)
+			}
+		}
+	}
+	if got := number(t, "-1").Neg(); got != number(t, "1") || !(D{}).IsZero() || got.IsZero() {
+		t.Errorf("Neg %s", got)
+	}
+	for in, want := range map[string]string{"20": "20", "0": "0", "0.50": "0.5", "-1.25": "-1.25", "100": "100"} {
+		if got := number(t, in).Short(); got != want {
+			t.Errorf("%s short %s, want %s", in, got, want)
+		}
 	}
 }

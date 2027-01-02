@@ -1,0 +1,35 @@
+{
+ "case": "Requests within the free tier",
+ "like": "G01",
+ "lines": [
+  {
+   "cost": "0",
+   "cost_at_list": "0",
+   "cost_at_effective_price_default": "0",
+   "usage_amount": "1500000",
+   "usage_unit": "requests",
+   "pricing_amount": "1500000",
+   "pricing_unit": "requests",
+   "list_price": "0",
+   "effective_price_default": "0",
+   "pricing_unit_quantity": "1000000"
+  }
+ ],
+ "rows": [
+  {
+   "BilledCost": "0.000000000000",
+   "EffectiveCost": "0.000000000000",
+   "PricingCurrencyEffectiveCost": "0.000000000000",
+   "ListCost": "0.000000000000",
+   "ContractedCost": "0.000000000000",
+   "ListUnitPrice": "0.000000000000",
+   "ContractedUnitPrice": "0.000000000000",
+   "PricingCurrencyListUnitPrice": "0.000000000000",
+   "PricingCurrencyContractedUnitPrice": "0.000000000000",
+   "ConsumedQuantity": "1500000.000000000000",
+   "ConsumedUnit": "requests",
+   "PricingQuantity": "1500000.000000000000",
+   "PricingUnit": "requests"
+  }
+ ]
+}

@@ -1,0 +1,15 @@
+{
+ "case": "A Spot price",
+ "like": "G01",
+ "lines": [
+  {
+   "sku_description": "Spot Preemptible E2 Instance Core running in Americas"
+  }
+ ],
+ "rows": [
+  {
+   "ChargeDescription": "Spot Preemptible E2 Instance Core running in Americas",
+   "PricingCategory": "Dynamic"
+  }
+ ]
+}

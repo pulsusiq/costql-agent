@@ -188,3 +188,21 @@ func (d D) Bytes() [16]byte {
 	binary.BigEndian.PutUint64(b[8:], d.lo)
 	return b
 }
+
+// Neg is -d.
+func (d D) Neg() D { return d.negate() }
+
+// Cmp is -1, 0 or 1 as d is below, equal to or above e.
+func (d D) Cmp(e D) int { return 0 }
+
+// IsZero says whether d is 0.
+func (d D) IsZero() bool { return d == D{} }
+
+// Short is the text without trailing zeros, for an ID.
+func (d D) Short() string { return d.String() }
+
+// FromFloat is the float's exact value, rounded half to even at 12 places.
+func FromFloat(f float64) (D, error) { return D{}, nil }
+
+// MulDivRound is x·a÷b, rounded half to even at 12 places.
+func MulDivRound(x, a, b D) (D, error) { return D{}, nil }

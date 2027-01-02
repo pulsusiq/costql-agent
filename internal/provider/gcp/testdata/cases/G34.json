@@ -1,0 +1,20 @@
+{
+ "case": "Quantities as Google's floats hold them",
+ "like": "G01",
+ "lines": [
+  {
+   "usage_amount": "31657138786926592",
+   "usage_unit": "byte-seconds",
+   "pricing_amount": "0.0009765625",
+   "pricing_unit": "gibibyte"
+  }
+ ],
+ "rows": [
+  {
+   "ConsumedQuantity": "31657138786926592.000000000000",
+   "ConsumedUnit": "byte-seconds",
+   "PricingQuantity": "0.000976562500",
+   "PricingUnit": "gibibyte"
+  }
+ ]
+}

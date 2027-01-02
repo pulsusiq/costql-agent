@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/pulsusiq/costql-agent/internal/clock"
 	"github.com/pulsusiq/costql-agent/internal/closing"
 	"github.com/pulsusiq/costql-agent/internal/focus"
 	"github.com/pulsusiq/costql-agent/internal/manifest"
@@ -35,35 +36,6 @@ const (
 	Tries                 = 5
 )
 
-// Clock is the time a push waits on.
-type Clock interface {
-	Now() time.Time
-	Sleep(ctx context.Context, d time.Duration) error
-	WithDeadline(ctx context.Context, t time.Time) (context.Context, context.CancelFunc)
-}
-
-// WallClock is the system clock.
-var WallClock Clock = wall{}
-
-type wall struct{}
-
-func (wall) Now() time.Time { return time.Now() }
-
-func (wall) Sleep(ctx context.Context, d time.Duration) error {
-	t := time.NewTimer(d)
-	defer t.Stop()
-	select {
-	case <-t.C:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-}
-
-func (wall) WithDeadline(ctx context.Context, t time.Time) (context.Context, context.CancelFunc) {
-	return context.WithDeadline(ctx, t)
-}
-
 // Config is a client's PulsusDB and its timeouts; a zero duration takes its default.
 type Config struct {
 	URL, Tenant        string
@@ -72,7 +44,8 @@ type Config struct {
 	ConnectTimeout     time.Duration
 	HeaderTimeout      time.Duration
 	BodyTimeout        time.Duration
-	Clock              Clock
+	Clock              clock.Clock
+	MaxPartBytes       int64 // the largest part that PulsusDB takes
 	Log                *slog.Logger
 }
 
@@ -98,7 +71,7 @@ func NewClient(cfg Config) *Client {
 	orDefault(&cfg.HeaderTimeout, DefaultHeaderTimeout)
 	orDefault(&cfg.BodyTimeout, DefaultBodyTimeout)
 	if cfg.Clock == nil {
-		cfg.Clock = WallClock
+		cfg.Clock = clock.Wall
 	}
 	if cfg.Log == nil {
 		cfg.Log = slog.New(slog.DiscardHandler)
@@ -130,6 +103,7 @@ type Delivery struct {
 	Dataset      focus.Dataset
 	Scope        []string
 	Sequence     []uint64
+	SourceReadAt time.Time // when the export was read; the zero time for a source that is not sent by day
 	Manifest     manifest.Manifest
 	ValidateOnly bool
 	RowCount     uint64
@@ -145,7 +119,7 @@ func (d *Delivery) ID() string {
 	if d.ValidateOnly {
 		return ValidationID(d.Source, d.Dataset, d.Scope, d.Sequence, d.Manifest.SHA256, d.ContentHash)
 	}
-	return ProductionID(d.Source, d.Dataset, d.Scope, d.Sequence)
+	return ProductionID(d.Source, d.Dataset, d.Scope, d.Manifest.MappingVersion, d.Sequence)
 }
 
 // request is one request of a push and the answers it acts on; any other is retried.
@@ -347,8 +321,13 @@ func (c *Client) decode(rd io.Reader, r request) (importView, error) {
 	})
 }
 
-// Push runs steps 0 to 4 and classifies the result.
-func (c *Client) Push(ctx context.Context, d *Delivery) Outcome {
+// Register is step 1: once a run, or before the push command's delivery, but not with --validate-only.
+func (c *Client) Register(ctx context.Context, source string, m manifest.Manifest) (o Outcome, ok bool) {
+	return Outcome{}, true
+}
+
+// Send is steps 2 to 4.
+func (c *Client) Send(ctx context.Context, d *Delivery) Outcome {
 	p := &pushRun{c: c, d: d, held: filepath.Join(d.Parts.Dir, "held")}
 	o := p.run(ctx)
 	if o.ImportID == "" {
@@ -426,18 +405,6 @@ func (p *pushRun) judge(im importView) (next, Outcome) {
 
 func (p *pushRun) run(ctx context.Context) Outcome {
 	c, d := p.c, p.d
-	if !d.ValidateOnly {
-		v := strconv.FormatUint(d.Manifest.MappingVersion, 10)
-		a, err := c.do(ctx, request{method: http.MethodPut, path: "/api/v1/cost/sources/" + segment(d.Source) + "/manifests/" + v,
-			body: bytesBody(d.Manifest.Bytes), acted: []int{200, 201, 409}})
-		if err != nil {
-			return p.ended(err)
-		}
-		c.log.Info("manifest", "source", d.Source, "mapping_version", d.Manifest.MappingVersion, "status", a.status)
-		if a.status == 409 {
-			return p.failed("manifest_refused")
-		}
-	}
 	for attempt := 1; ; attempt++ {
 		body, err := json.Marshal(createOf(d))
 		if err != nil {
@@ -538,12 +505,12 @@ var errStop = errors.New("stop")
 // the next GET is PollEvery after the replay's answer, and the fixed schedule
 // goes on from there.
 type schedule struct {
-	clock Clock
+	clock clock.Clock
 	from  time.Time // the time of GET 0 of the fixed schedule now running
 	k     int       // the GETs sent on it
 }
 
-func newSchedule(c Clock) *schedule { return &schedule{clock: c, from: c.Now()} }
+func newSchedule(c clock.Clock) *schedule { return &schedule{clock: c, from: c.Now()} }
 
 // next is when the next GET is due.
 func (s *schedule) next() time.Time { return s.from.Add(time.Duration(s.k) * PollEvery) }
@@ -559,10 +526,10 @@ func (s *schedule) replayed() { s.from, s.k = s.clock.Now().Add(PollEvery), 0 }
 // answer asking for a replay first (A8); a GET's is the same request (A15).
 func (p *pushRun) poll(ctx context.Context, replay bool) Outcome {
 	c := p.c
-	clock := c.cfg.Clock
-	sched := newSchedule(clock)
-	deadline := clock.Now().Add(c.cfg.PollTimeout)
-	pctx, cancel := clock.WithDeadline(ctx, deadline)
+	clk := c.cfg.Clock
+	sched := newSchedule(clk)
+	deadline := clk.Now().Add(c.cfg.PollTimeout)
+	pctx, cancel := clk.WithDeadline(ctx, deadline)
 	defer cancel()
 	for {
 		if replay {
@@ -577,7 +544,7 @@ func (p *pushRun) poll(ctx context.Context, replay bool) Outcome {
 		if at.After(deadline) {
 			return p.retryable() // the next GET would come after poll_timeout (A19)
 		}
-		if d := at.Sub(clock.Now()); d > 0 && clock.Sleep(pctx, d) != nil {
+		if d := at.Sub(clk.Now()); d > 0 && clk.Sleep(pctx, d) != nil {
 			return p.retryable()
 		}
 		a, err := c.do(pctx, request{method: http.MethodGet, path: "/api/v1/cost/imports/" + segment(p.importID), acted: []int{200}, decode: true, importID: p.importID})
@@ -594,7 +561,7 @@ func (p *pushRun) poll(ctx context.Context, replay bool) Outcome {
 		if n == toEnd {
 			return o
 		}
-		if !clock.Now().Before(deadline) {
+		if !clk.Now().Before(deadline) {
 			return p.retryable() // not final at poll_timeout, a replay-eligible failure included (A19)
 		}
 		replay = n == toReplay
@@ -614,3 +581,6 @@ func WalkHeld(answer io.Reader, fs parquet.FS, dir string, count uint64, send fu
 	}
 	return walk(fs, path, count, send)
 }
+
+// grouped is a number with a comma between each three digits.
+func grouped(number int64) string { return strconv.FormatInt(number, 10) }

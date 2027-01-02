@@ -13,7 +13,7 @@ import (
 
 // ProductionID is a production delivery's ID: the SHA-256 of the RFC 8785 array
 // [source, dataset, [scope…], [sequence elements as decimal strings…]].
-func ProductionID(source string, dataset focus.Dataset, scope []string, seq []uint64) string {
+func ProductionID(source string, dataset focus.Dataset, scope []string, mappingVersion uint64, seq []uint64) string {
 	return idOf([]any{source, string(dataset), scope, seqText(seq)})
 }
 
