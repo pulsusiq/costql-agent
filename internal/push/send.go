@@ -166,7 +166,7 @@ func (p *pushRun) overtaken(im importView) Kind {
 			return Refused // a newer agent has this source
 		}
 		return Older
-	case im.Reason == "sequence_conflict" && p.d.RowCount == 0:
+	case im.Reason == "sequence_conflict" && p.d.RowCount == 0 && slices.Equal(im.ActiveSequence, p.d.Sequence):
 		return Unchanged // a day without lines is there
 	case im.Reason == "sequence_conflict":
 		return Failed
@@ -236,9 +236,12 @@ func (p *pushRun) create(ctx context.Context) (importView, error) {
 func (p *pushRun) receive(ctx context.Context, im importView) (importView, error) {
 	d := p.d
 	if im.RowsPerPart != 0 && im.RowsPerPart != d.Parts.RowsPerPart && d.RowCount > 0 {
-		parts, _, err := d.Respool(ctx, im.RowsPerPart)
+		parts, contentHash, err := d.Respool(ctx, im.RowsPerPart)
 		if err != nil {
 			return importView{}, local(err)
+		}
+		if contentHash != d.ContentHash {
+			return importView{}, local(errSourceChanged)
 		}
 		d.Parts = parts
 		if err := p.fits(); err != nil {
@@ -275,7 +278,10 @@ func (p *pushRun) receive(ctx context.Context, im importView) (importView, error
 	return p.answered(a.imp), nil
 }
 
-var errStop = errors.New("stop")
+var (
+	errStop          = errors.New("stop")
+	errSourceChanged = errors.New("the source has changed between two reads of it")
+)
 
 // part sends part n.
 func (p *pushRun) part(ctx context.Context, n uint64) (status int, err error) {

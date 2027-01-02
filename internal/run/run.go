@@ -31,9 +31,9 @@ type Runner struct {
 
 // ending is why a run stops, and the day that it stops at if that is blocked.
 type ending struct {
-	kind   Kind
-	reason string
-	at     provider.ScopeKey
+	kind      Kind
+	reason    string
+	day, bill string
 }
 
 func (e *ending) Error() string { return string(e.kind) + ": " + e.reason }
@@ -57,7 +57,7 @@ func (r *Runner) Once(ctx context.Context, id string, p provider.Provider) Resul
 		end := o.ending(ctx, err)
 		o.result.Kind, o.result.Reason = end.kind, end.reason
 		if end.kind == Blocked {
-			o.result.Day, o.result.Bill = end.at.Day(), end.at.Bill()
+			o.result.Day, o.result.Bill = end.day, end.bill
 		}
 	}
 	o.result.ReportedTo = o.state.ReportedTo
@@ -67,7 +67,9 @@ func (r *Runner) Once(ctx context.Context, id string, p provider.Provider) Resul
 func (o *once) run(ctx context.Context) error {
 	started := o.Clock.Now()
 	registered := o.provider.Manifest()
-	if err := o.state.Adopt(state.PulsusDB{}, o.provider.Start(), registered.MappingVersion); err != nil {
+	url, tenant := o.Push.Destination()
+	at := state.PulsusDB{URL: url, Tenant: tenant}
+	if err := o.state.Adopt(at, o.provider.Start(), registered.MappingVersion); err != nil {
 		return &ending{kind: Refused, reason: err.Error()}
 	}
 	if outcome, ok := o.Push.Register(ctx, o.result.Source, registered); !ok {
@@ -79,10 +81,15 @@ func (o *once) run(ctx context.Context) error {
 	}
 	for _, change := range found.Changes {
 		if !o.provider.Sends(change) {
-			o.log.Info("before the start, not sent", "day", change.Day, "bill", change.Scope.Bill())
+			o.log.Info("before the start, not sent", "day", change.Day, "bill", change.Bill)
 		}
 	}
 	o.state.Saw(found)
+	if o.state.NewestExportUS == 0 { // none on a bill that is sent; an account can be idle since before the first
+		if o.state.NewestExportUS, err = o.provider.Newest(ctx); err != nil {
+			return err
+		}
+	}
 	if o.state.NewestExportUS == 0 {
 		o.log.Warn(provider.NoLine)
 	}
@@ -91,9 +98,8 @@ func (o *once) run(ctx context.Context) error {
 		return err
 	}
 	if stop := o.list.Stop; stop != nil {
-		at := provider.ParseScope(stop.Scope)
-		o.log.Error("blocked", "day", at.Day(), "bill", at.Bill(), "reason", stop.Reason)
-		return &ending{kind: Blocked, reason: stop.Reason, at: at}
+		o.log.Error("blocked", "day", stop.Day, "bill", stop.Bill, "reason", stop.Reason)
+		return &ending{kind: Blocked, reason: stop.Reason, day: stop.Day, bill: stop.Bill}
 	}
 	if found.Until != 0 {
 		o.state.Watermark = &found.Until
@@ -176,7 +182,7 @@ func (o *once) deliver(ctx context.Context, d provider.Delivery) (err error) {
 	case push.Unchanged, push.Older:
 		o.result.Unchanged++
 	case push.Failed:
-		o.log.Error("blocked", "day", item.Day, "bill", item.Scope.Bill(), "reason", outcome.Reason)
+		o.log.Error("blocked", "day", item.Day, "bill", item.Bill, "reason", outcome.Reason)
 		return o.block(item, outcome.Reason)
 	default:
 		return stopped(outcome)
@@ -215,7 +221,10 @@ func (o *once) prepare(ctx context.Context, dir string, item Item, d provider.De
 			return nil, "", err
 		}
 		err = o.provider.Read(ctx, []provider.Change{item.Change}, o.found.Until, func(d provider.Delivery) (err error) {
-			again, _, err = o.spool(ctx, dir, rowsPerPart, d)
+			var summary *focus.Summary
+			if again, summary, err = o.spool(ctx, dir, rowsPerPart, d); err == nil {
+				contentHash = summary.ContentHash()
+			}
 			return err
 		})
 		var unread *provider.Error
@@ -225,14 +234,14 @@ func (o *once) prepare(ctx context.Context, dir string, item Item, d provider.De
 		if err == nil && again == nil {
 			err = errOrder
 		}
-		return again, "", err
+		return again, contentHash, err
 	}
 	return prepared, nil
 }
 
 // refused makes a blocked day of a fault in its lines or its rows.
 func (o *once) refused(item Item, err error) error {
-	log := o.log.With("day", item.Day, "bill", item.Scope.Bill())
+	log := o.log.With("day", item.Day, "bill", item.Bill)
 	var check *validate.Failure
 	var cell *focus.CellError
 	switch {
@@ -248,11 +257,11 @@ func (o *once) refused(item Item, err error) error {
 
 // block writes down that the source stops at an item until it changes.
 func (o *once) block(item Item, reason string) error {
-	o.state.Blocked = &state.Blocked{Scope: item.Scope.String(), ExportTimeUS: item.LatestExport, Reason: reason}
+	o.state.Blocked = &state.Blocked{Scope: item.Scope.String(), Day: item.Day, Bill: item.Bill, ExportTimeUS: item.LatestExport, Reason: reason}
 	if err := o.save(); err != nil {
 		return err
 	}
-	return &ending{kind: Blocked, reason: reason, at: item.Scope}
+	return &ending{kind: Blocked, reason: reason, day: item.Day, bill: item.Bill}
 }
 
 // done writes down that an item is in PulsusDB.
@@ -270,7 +279,7 @@ func (o *once) done(item Item) error {
 	case o.next < len(o.list.Items):
 		o.reported(beside(o.list.Items[o.next].Day, -1))
 	case o.list.Stop != nil:
-		o.reported(beside(provider.ParseScope(o.list.Stop.Scope).Day(), -1))
+		o.reported(beside(o.list.Stop.Day, -1))
 	}
 	return o.save()
 }

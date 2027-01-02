@@ -159,7 +159,11 @@ func write(fs parquet.FS, path string, text []byte) (err error) {
 var ErrExport = errors.New("export_table has changed: copy the old table's partitions into the new one, then move the state file away")
 
 // Adopt empties, keeps or refuses the state for what the configuration says now.
-func (s *Source) Adopt(_ PulsusDB, start provider.Start, mappingVersion uint64) error {
+// Another PulsusDB, or another tenant, has nothing of the source.
+func (s *Source) Adopt(at PulsusDB, start provider.Start, mappingVersion uint64) error {
+	if s.PulsusDB != at {
+		*s = Source{PulsusDB: at, Done: map[string]int64{}}
+	}
 	switch {
 	case s.ExportTable != "" && s.ExportTable != start.Export:
 		return ErrExport
@@ -167,7 +171,7 @@ func (s *Source) Adopt(_ PulsusDB, start provider.Start, mappingVersion uint64) 
 		return fmt.Errorf("start_day cannot move forward: PulsusDB has costs from %s", s.PublishedFrom)
 	}
 	if s.MappingVersion != mappingVersion || start.Day < s.StartDay {
-		*s = Source{PublishedFrom: s.PublishedFrom, Done: map[string]int64{}} // all is read again
+		*s = Source{PulsusDB: at, PublishedFrom: s.PublishedFrom, Done: map[string]int64{}} // all is read again
 	}
 	s.MappingVersion, s.StartDay, s.ExportTable = mappingVersion, start.Day, start.Export
 	return nil

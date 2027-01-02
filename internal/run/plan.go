@@ -72,7 +72,7 @@ func Plan(found provider.Found, st *state.Source, p provider.Provider, now time.
 		return sent && (exported == item.LatestExport || !item.hasLines())
 	})
 	slices.SortFunc(items, func(one, other Item) int {
-		return strings.Compare(one.Day+one.Scope.Bill(), other.Day+other.Scope.Bill())
+		return strings.Compare(one.Day+one.Bill, other.Day+other.Bill)
 	})
 	if stop := st.Blocked; stop != nil {
 		at := slices.IndexFunc(items, func(item Item) bool {

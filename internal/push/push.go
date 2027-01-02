@@ -92,6 +92,9 @@ func NewClient(cfg Config) *Client {
 	return &Client{cfg: cfg, dest: dest, destErr: err, http: &http.Client{Transport: tr, CheckRedirect: noRedirect}, log: cfg.Log}
 }
 
+// Destination is where the client pushes: PulsusDB's address and the tenant.
+func (c *Client) Destination() (url, tenant string) { return c.dest.URL(""), c.cfg.Tenant }
+
 // Timeouts are the client's connect, header and body timeouts.
 func (c *Client) Timeouts() (connect, header, body time.Duration) {
 	return c.cfg.ConnectTimeout, c.cfg.HeaderTimeout, c.cfg.BodyTimeout
@@ -126,6 +129,9 @@ func (e *Ended) Error() string { return e.Reason }
 func (d *Delivery) ID() string {
 	if d.ValidateOnly {
 		return ValidationID(d.Source, d.Dataset, d.Scope, d.Sequence, d.Manifest.SHA256, d.ContentHash)
+	}
+	if d.SourceReadAt.IsZero() {
+		return ProductionID(d.Source, d.Dataset, d.Scope, d.Sequence)
 	}
 	return DayID(d.Source, d.Dataset, d.Scope, d.Manifest.MappingVersion, d.Sequence)
 }
@@ -287,8 +293,11 @@ func (c *Client) try(ctx context.Context, r request) (a answer, acted bool, err 
 	case !slices.Contains(r.imports, a.status):
 		return a, true, nil // its body is not read
 	}
-	if a.imp, err = decodeTo(said, r.held, r.heldFS, r.onFailure); isLocal(err) {
+	switch a.imp, err = decodeTo(said, r.held, r.heldFS, r.onFailure); {
+	case isLocal(err):
 		return a, false, err
+	case a.status >= 400 && errors.Is(err, errAnswer):
+		return a, true, nil // a refusal without an import is one too
 	}
 	return a, err == nil, nil
 }

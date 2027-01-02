@@ -33,8 +33,12 @@ type osFS struct{}
 
 func (osFS) MkdirAll(p string, m os.FileMode) error { return os.MkdirAll(p, m) }
 func (osFS) MkdirTemp(d, p string) (string, error)  { return os.MkdirTemp(d, p) }
-func (osFS) Create(n string) (File, error)          { return os.Create(filepath.Clean(n)) }
 func (osFS) Open(n string) (File, error)            { return os.Open(filepath.Clean(n)) }
 func (osFS) Rename(o, n string) error               { return os.Rename(o, n) }
 func (osFS) Remove(n string) error                  { return os.Remove(n) }
 func (osFS) RemoveAll(p string) error               { return os.RemoveAll(p) }
+
+// Create makes a file that its owner alone can read: parts are bills, and the state names accounts.
+func (osFS) Create(n string) (File, error) {
+	return os.OpenFile(filepath.Clean(n), os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o600)
+}

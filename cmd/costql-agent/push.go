@@ -130,8 +130,9 @@ func pushed(ctx context.Context, args []string, e env, log *slog.Logger) push.Ou
 			return nil, "", err
 		}
 		defer closing.Into(&err, rd)
-		out, err = parquet.Spool(ctx, e.fs, dir, rd.Columns(), rowsPerPart, rd.Next, focus.NewSummary(rd.Columns()))
-		return out, "", err
+		again := focus.NewSummary(rd.Columns())
+		out, err = parquet.Spool(ctx, e.fs, dir, rd.Columns(), rowsPerPart, rd.Next, again)
+		return out, again.ContentHash(), err
 	}
 	client := newClient(cfg, e, log)
 	if !*validateOnly {

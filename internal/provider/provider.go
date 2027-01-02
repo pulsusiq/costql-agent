@@ -15,29 +15,11 @@ import (
 )
 
 // ScopeKey names one delivery scope, as the provider's manifest declares its
-// keys: the billing account, the bill and the day.
+// keys. Which of them is what, the provider alone knows.
 type ScopeKey struct{ Parts []string }
 
-const scopeSeparator = "|"
-
-// String is the scope as one text, which ParseScope reads.
-func (k ScopeKey) String() string { return strings.Join(k.Parts, scopeSeparator) }
-
-// ParseScope reads a scope from its text.
-func ParseScope(text string) ScopeKey { return ScopeKey{Parts: strings.Split(text, scopeSeparator)} }
-
-// Bill is the bill that the scope is on.
-func (k ScopeKey) Bill() string { return k.part(1) }
-
-// Day is the scope's usage day.
-func (k ScopeKey) Day() string { return k.part(2) }
-
-func (k ScopeKey) part(i int) string {
-	if i >= len(k.Parts) {
-		return ""
-	}
-	return k.Parts[i]
-}
+// String is the scope as one text.
+func (k ScopeKey) String() string { return strings.Join(k.Parts, "|") }
 
 // Sequence is compared element by element; PulsusDB keeps the active one per scope.
 type Sequence []uint64

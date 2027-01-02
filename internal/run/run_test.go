@@ -99,6 +99,7 @@ func (f *fixture) runCtx(ctx context.Context, id string) run.Result {
 
 func (f *fixture) statePath() string { return filepath.Join(f.dir, "state", "agent.json") }
 
+// state is the state file, with PulsusDB's address, which is another in each test, as "pulsus".
 func (f *fixture) state() string {
 	raw, err := os.ReadFile(f.statePath())
 	if errors.Is(err, os.ErrNotExist) {
@@ -107,7 +108,7 @@ func (f *fixture) state() string {
 	if err != nil {
 		f.t.Fatal(err)
 	}
-	return string(raw)
+	return strings.ReplaceAll(string(raw), f.address, "pulsus")
 }
 
 func (f *fixture) source(id string) state.Source {
@@ -210,10 +211,10 @@ func TestExample(t *testing.T) {
 		}
 	}
 	scope := func(bill, day string) string { return gcptest.Account + "|" + bill + "|" + day }
-	if want := `{"version":2,"sources":{"gcp-a":{"mapping_version":1,"start_day":"2026-12-30","export_table":"` + gcptest.Table + `",` +
+	if want := `{"version":2,"sources":{"gcp-a":{"pulsusdb":{"url":"pulsus","tenant":"acme"},"mapping_version":1,"start_day":"2026-12-30","export_table":"` + gcptest.Table + `",` +
 		`"watermark":null,"published_from":"2026-12-30","reported_to":"2026-12-31","newest_day":"2027-01-01","newest_export_us":1798864512329526,` +
 		`"done":{"` + scope("202612", "2026-12-30") + `":1798864512329524,"` + scope("202612", "2026-12-31") + `":0,"` + scope("202612", "2027-01-01") + `":1798864512329525},` +
-		`"blocked":{"scope":"` + scope("202701", "2027-01-01") + `","export_time_us":1798864512329526,"reason":"checks"}}}}` + "\n"; f.state() != want {
+		`"blocked":{"scope":"` + scope("202701", "2027-01-01") + `","day":"2027-01-01","bill":"202701","export_time_us":1798864512329526,"reason":"checks"}}}}` + "\n"; f.state() != want {
 		t.Errorf("state\n%s, want\n%s", f.state(), want)
 	}
 	if !strings.Contains(f.logs.String(), `"day":"2026-12-29","bill":"202612"`) {
@@ -596,7 +597,7 @@ func TestScopeOrder(t *testing.T) {
 	for _, name := range []string{"stopped", "stopped in front of it"} {
 		got := f.run("gcp-a")
 		f.want(name, got, run.Blocked, 1)
-		if got.Day != "2026-12-30" || got.Bill != "202612" {
+		if got.Day != "2026-11-15" || got.Bill != "202612" {
 			t.Errorf("%s: %+v", name, got)
 		}
 	}
@@ -680,7 +681,7 @@ func TestStartAndExportChange(t *testing.T) {
 	f.startDay = "2026-12-30"
 	f.want("the old start", f.run("gcp-a"), run.OK, 0)
 	// Another table: the state holds the old name.
-	before := f.state()
+	before := strings.ReplaceAll(f.state(), `"pulsus"`, `"`+f.address+`"`)
 	if err := os.WriteFile(f.statePath(), []byte(strings.Replace(before, "billing.gcp", "moved.gcp", 1)), 0o600); err != nil {
 		t.Fatal(err)
 	}
