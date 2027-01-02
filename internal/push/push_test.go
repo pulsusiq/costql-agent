@@ -941,10 +941,8 @@ func TestRetries(t *testing.T) {
 	})
 	t.Run("no listener", func(t *testing.T) {
 		e := newEnv(t)
-		hs := httptest.NewServer(http.NotFoundHandler())
-		u := hs.URL
-		hs.Close()
-		o, _ := e.run(e.client(func(c *Config) { c.URL = u }), e.delivery(push5, 2, seqD02, e.m1))
+		// A port that no other test's server is ever given; one just closed can be.
+		o, _ := e.run(e.client(func(c *Config) { c.URL = "http://127.0.0.1:1" }), e.delivery(push5, 2, seqD02, e.m1))
 		wantOutcome(t, o, Retryable, 2)
 		if fmt.Sprint(e.clock.Sleeps()) != "[1s 2s 4s 8s]" || !hasEvent(e.logs.String(), "retry") {
 			t.Errorf("sleeps %v", e.clock.Sleeps())
