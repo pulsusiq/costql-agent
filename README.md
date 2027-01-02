@@ -22,6 +22,10 @@ file named by `GOOGLE_APPLICATION_CREDENTIALS`. They need two roles:
 | `roles/bigquery.dataViewer` | The export's dataset |
 | `roles/bigquery.jobUser` | The project that the statements run in, `job_project` |
 
+The agent follows no redirect, neither of BigQuery nor of the address that a key file
+or a federation is logged in at. Only the metadata server of Google Cloud is asked by
+Google's library alone.
+
 **3. The source.** Register it once in PulsusDB, with the one billing account that
 the export is for. That account cannot be changed later.
 
@@ -82,7 +86,8 @@ $ costql-agent run --config agent.yaml --once; echo $?
 0
 ```
 
-`check` has BigQuery plan the statements of a run, which reads nothing, and then
+`check` has BigQuery plan the statements of a run, which reads nothing but shows a
+column that is missing or of another type, and then
 reads four columns of the export to find its first day. It sends nothing to PulsusDB.
 If Google refuses a statement, `detail` is what Google says.
 
@@ -96,14 +101,14 @@ with by the next one.
 | `blocked` | 1 | A day is refused, by PulsusDB or by the agent's own checks: `day`, `bill` and `reason` say which. The run stops in front of it, and the next one tries again once the day has new lines |
 | `refused` | 1 | Asking again would change nothing: a login, a permission, a setting |
 | `retryable` | 2 | No answer, or not in time. The next run goes on |
-| `error` | 3 | This machine, or the configuration |
+| `error` | 3 | This machine, or the configuration; `lines_missing`: the export gave fewer new lines of a day than it had counted just before, so the day is not sent, and the next run reads it again |
 
 With more than one source the exit status is the highest. `--source <id>` runs one.
 
 **When the export moves to another dataset**, the agent refuses to go on, since the
 new table lacks the days before the move: copy the old table's partitions into the new
 one, then move the state file away. Without its state file the agent reads everything
-again, and nothing is counted twice.
+again, and nothing is counted twice. It does the same when `url` or `tenant` is another.
 
 ## What the log says
 

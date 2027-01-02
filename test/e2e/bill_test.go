@@ -145,12 +145,15 @@ func (a *agent) ask(query string, at time.Time, label string) (sums map[string]s
 	return sums, answer.Warnings
 }
 
-// answers checks the sums by a label, and that one of the warnings begins with each text.
+// answers checks the sums by a label, and that the warnings are as many as the texts, one beginning with each.
 func (a *agent) answers(query string, at time.Time, label string, want map[string]string, warned ...string) {
 	a.t.Helper()
 	sums, warnings := a.ask(query, at, label)
 	if fmt.Sprint(sums) != fmt.Sprint(want) {
 		a.t.Errorf("%s: %v, want %v", query, sums, want)
+	}
+	if len(warnings) != len(warned) {
+		a.t.Errorf("%s: warnings %q, want %q", query, warnings, warned)
 	}
 	for _, text := range warned {
 		if !slices.ContainsFunc(warnings, func(w string) bool { return strings.HasPrefix(w, text) }) {
@@ -165,12 +168,11 @@ type answer struct {
 	warned []string
 }
 
-// byClock is the first answer until the days of the example are longer ago than
-// the source has sent: PulsusDB goes by its own clock, and from 4 January 2027 on
-// waits for the 3rd. Then the costs of 2 January count, with a warning that some
-// can be missing.
-func byClock(caughtUp, later answer) answer {
-	if time.Now().Before(gcptest.At("2027-01-04T00:00")) {
+// byClock is the first answer until PulsusDB, which goes by its own clock, waits
+// for the day after the last one sent: from two days after that one on. Then the
+// costs of the last day count, with a warning that some can be missing.
+func byClock(lastSent string, caughtUp, later answer) answer {
+	if time.Now().Before(gcptest.At(lastSent+"T00:00").AddDate(0, 0, 2)) {
 		return caughtUp
 	}
 	return later
@@ -199,7 +201,7 @@ func TestFirstBill(t *testing.T) {
 	noon := gcptest.At("2027-01-02T12:00")
 	complete := completeTo(gcptest.At("2027-01-01T11:00"))
 	sums := func(caughtUp, later map[string]string) answer {
-		return byClock(answer{caughtUp, []string{complete, from30th}}, answer{later, []string{notCaughtUp}})
+		return byClock("2027-01-02", answer{caughtUp, []string{complete, from30th}}, answer{later, []string{notCaughtUp}})
 	}
 	a.check(effective, noon, "", sums(map[string]string{"": "1.23"}, map[string]string{"": "1.63"}))
 	a.check("sum by (cloud_service) (sum_over_time(costql:effective[30d]))", noon, "cloud_service",
@@ -207,7 +209,7 @@ func TestFirstBill(t *testing.T) {
 	a.check(`sum by ("`+tagCluster+`") (sum_over_time(costql:effective[30d]))`, noon, tagCluster,
 		sums(map[string]string{"shop": "0.88", untaggedValue: "0.35"}, map[string]string{"shop": "1.28", untaggedValue: "0.35"}))
 	a.check("sum(sum_over_time(costql:invoice[30d]))", gcptest.At("2026-12-31T08:00"), "",
-		byClock(answer{map[string]string{"": "0.53"}, []string{from30th}}, answer{map[string]string{"": "0.53"}, []string{notCaughtUp}}))
+		byClock("2027-01-02", answer{map[string]string{"": "0.53"}, []string{from30th}}, answer{map[string]string{"": "0.53"}, []string{notCaughtUp}}))
 }
 
 // TestExample is design §5.2's: a line without a ServiceCategory, and the corrected conversion.
@@ -236,7 +238,7 @@ func TestExample(t *testing.T) {
 		t.Errorf("the fault is not in the log: %s", a.logs.String())
 	}
 	noon := gcptest.At("2027-01-02T12:00")
-	a.check(effective, noon, "", byClock(answer{map[string]string{"": "6.00"}, []string{completeTo(gcptest.At("2027-01-01T00:00")), from30th}},
+	a.check(effective, noon, "", byClock("2027-01-01", answer{map[string]string{"": "6.00"}, []string{completeTo(gcptest.At("2027-01-01T00:00")), from30th}},
 		answer{map[string]string{"": "10.00"}, []string{notCaughtUp}}))
 	a.export.Add(two("2027-01-02T03:00", "202701", newest+3))
 	corrected := func(p provider.Provider) provider.Provider { return providertest.Wrapped{Provider: p, Version: 2} }
@@ -244,7 +246,7 @@ func TestExample(t *testing.T) {
 	if got.Kind != run.OK || got.Published != 4 || got.Unchanged != 1 {
 		t.Fatalf("%+v\n%s", got, a.logs.String())
 	}
-	a.check(effective, noon, "", byClock(answer{map[string]string{"": "14.00"}, []string{completeTo(gcptest.At("2027-01-01T11:00")), from30th}},
+	a.check(effective, noon, "", byClock("2027-01-02", answer{map[string]string{"": "14.00"}, []string{completeTo(gcptest.At("2027-01-01T11:00")), from30th}},
 		answer{map[string]string{"": "16.00"}, []string{notCaughtUp}}))
 }
 
