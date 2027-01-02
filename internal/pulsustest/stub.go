@@ -794,7 +794,6 @@ func (s *Server) create(so *source, body []byte) answer {
 	}
 	if old := held[key]; old != nil && old.reason != "expired" {
 		if old.c.ContentHash == c.ContentHash {
-			s.advance(old)
 			return importAnswer(200, old)
 		}
 		return importAnswer(409, &imp{src: so, c: c, state: "quarantined", reason: "sequence_conflict"}) // recorded nowhere: the held import stands

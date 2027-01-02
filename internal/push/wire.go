@@ -9,18 +9,20 @@ import (
 	"io"
 	"os"
 	"strconv"
+	"time"
 
 	"github.com/pulsusiq/costql-agent/internal/closing"
 	"github.com/pulsusiq/costql-agent/internal/parquet"
 )
 
-// The JSON spelling of v1.22 §8's create and import, decided here only.
+// The JSON spelling of a create and an import (PulsusDB's docs/api.md §11.4 and §11.7), decided here only.
 
 // create is a create's body, in this field order.
 type create struct {
 	DeliveryID      string            `json:"delivery_id"`
 	Dataset         string            `json:"dataset"`
 	Scope           []string          `json:"scope"`
+	SourceReadAt    string            `json:"source_read_at,omitempty"`
 	CorrectionStyle string            `json:"correction_style"`
 	Sequence        []uint64          `json:"sequence"`
 	MappingVersion  uint64            `json:"mapping_version"`
@@ -33,7 +35,6 @@ type create struct {
 	ControlTotals   map[string]Totals `json:"control_totals"`
 	ValidateOnly    bool              `json:"validate_only,omitempty"`
 	Manifest        json.RawMessage   `json:"manifest,omitempty"`
-	SourceFailure   string            `json:"source_failure,omitempty"`
 }
 
 func createOf(d *Delivery) create {
@@ -47,6 +48,9 @@ func createOf(d *Delivery) create {
 	if c.Sequence == nil {
 		c.Sequence = []uint64{}
 	}
+	if !d.SourceReadAt.IsZero() {
+		c.SourceReadAt = d.SourceReadAt.UTC().Truncate(time.Second).Format(time.RFC3339)
+	}
 	for k, v := range d.Totals {
 		c.ControlTotals[k] = Totals{Billed: v.Billed.String(), Effective: v.Effective.String()}
 	}
@@ -56,12 +60,13 @@ func createOf(d *Delivery) create {
 	return c
 }
 
-// importView is what an import answer tells the agent; parts_held goes to a file, failures past the first 100 are counted.
+// importView is what an import answer tells the agent; parts_held goes to a file, and of the failures the first 100 are kept.
 type importView struct {
 	ID             string
 	State          string
 	Reason         string
 	RowsPerPart    uint64
+	PartsHeld      uint64 // how many
 	ActiveSequence []uint64
 	ReplayEligible bool
 	Failures       []Failure
@@ -73,7 +78,8 @@ var errAnswer = errors.New("an import answer that is not an object")
 
 // decodeTo reads an import answer as a stream. parts_held, ascending, goes to
 // the file held as 8-byte big-endian numbers unless held is "" or the state
-// already read is not receiving; each failure goes to onFailure as it is read.
+// already read is not receiving; each failure of a failed import goes to
+// onFailure as it is read.
 func decodeTo(r io.Reader, held string, fs parquet.FS, onFailure func(id string, f Failure)) (importView, error) {
 	var v importView
 	if held != "" {
@@ -114,20 +120,21 @@ func decodeTo(r io.Reader, held string, fs parquet.FS, onFailure func(id string,
 				if err := d.Decode(&f); err != nil {
 					return err
 				}
-				v.FailuresTotal++
 				if len(v.Failures) < MaxFailuresShown {
 					v.Failures = append(v.Failures, f)
 				}
-				if onFailure != nil {
+				if onFailure != nil && v.State == "failed" {
 					onFailure(v.ID, f)
 				}
 				return nil
 			})
+		case "failures_total":
+			err = d.Decode(&v.FailuresTotal)
 		case "parts_held":
 			if held == "" || v.State != "" && v.State != "receiving" {
 				err = skip(d)
 			} else {
-				err = writeHeld(d, fs, held)
+				v.PartsHeld, err = writeHeld(d, fs, held)
 			}
 		default:
 			err = skip(d)
@@ -180,11 +187,11 @@ func skip(d *json.Decoder) error {
 	}
 }
 
-// writeHeld streams parts_held into the held file; a file error is local, a decoding error is not.
-func writeHeld(d *json.Decoder, fs parquet.FS, path string) error {
+// writeHeld streams parts_held into the held file and counts them; a file error is local, a decoding error is not.
+func writeHeld(d *json.Decoder, fs parquet.FS, path string) (count uint64, err error) {
 	f, err := fs.Create(path)
 	if err != nil {
-		return local(err)
+		return 0, local(err)
 	}
 	w := bufio.NewWriter(f)
 	var b [8]byte
@@ -205,6 +212,7 @@ func writeHeld(d *json.Decoder, fs parquet.FS, path string) error {
 		if _, err := w.Write(b[:]); err != nil {
 			return local(err)
 		}
+		count++
 		return nil
 	})
 	if err == nil {
@@ -213,7 +221,7 @@ func writeHeld(d *json.Decoder, fs parquet.FS, path string) error {
 	if cerr := f.Close(); err == nil {
 		err = local(cerr)
 	}
-	return err
+	return count, err
 }
 
 // walk calls send for each part 1…count the held file does not name; the file

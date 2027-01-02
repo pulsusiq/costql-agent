@@ -52,7 +52,7 @@ func (o Outcome) ExitCode() int {
 	switch o.Kind {
 	case Published, Unchanged, Validated:
 		return 0
-	case Failed:
+	case Failed, Older, Refused:
 		return 1
 	case Retryable:
 		return 2
@@ -84,6 +84,15 @@ type failedLine struct {
 	ActiveSequence []uint64  `json:"active_sequence"` // null: the scope has no publication
 	Failures       []Failure `json:"failures"`
 	FailuresTotal  int       `json:"failures_total"`
+}
+
+type refusedLine struct {
+	Outcome        Kind     `json:"outcome"`
+	ImportID       *string  `json:"import_id"`
+	State          *string  `json:"state"`
+	Reason         *string  `json:"reason"`
+	Names          *string  `json:"names"`
+	ActiveSequence []uint64 `json:"active_sequence"`
 }
 
 type retryableLine struct {
@@ -128,6 +137,8 @@ func (o Outcome) Line() []byte {
 		v = validatedLine{o.Kind, o.ImportID, o.State, emptyMap(o.ControlTotals)}
 	case Failed:
 		v = failedLine{o.Kind, orNull(o.ImportID), orNull(o.State), orNull(o.Reason), o.ActiveSequence, emptyList(o.Failures), o.FailuresTotal}
+	case Older, Refused:
+		v = refusedLine{o.Kind, orNull(o.ImportID), orNull(o.State), orNull(o.Reason), orNull(o.Names), o.ActiveSequence}
 	case Retryable:
 		v = retryableLine{o.Kind, o.ImportID}
 	default:

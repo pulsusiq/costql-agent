@@ -697,7 +697,7 @@ func TestAnswers(t *testing.T) {
 		{name: "commit 409 for ever", knobs: inject("POST", commit("imp-1"), 0, 409, ""),
 			want: append(slices.Clone(full[:5]), L("POST", commit("imp-1"), 409), question, L("POST", commit("imp-1"), 409), question), kind: Failed, reason: "no_progress"},
 		{name: "not published at poll_timeout", knobs: func(*env) pulsustest.Knobs { return pulsustest.Knobs{HoldAt: "validated"} },
-			want: append(slices.Clone(full[:6]), slices.Repeat([]string{question}, 182)...), kind: Retryable},
+			want: append(slices.Clone(full[:6]), slices.Repeat([]string{question}, 182)...), kind: Retryable, reason: "poll_timeout"},
 		{name: "superseded after the commit", knobs: func(e *env) pulsustest.Knobs {
 			return pulsustest.Knobs{After: func(q pulsustest.Request) {
 				if q.Path == commit("imp-1") {
@@ -895,7 +895,10 @@ func TestDroppedAnswer(t *testing.T) {
 			case 2:
 				again = L("POST", creates, 200)
 			}
-			want = append(append(want, again), full[k:]...)
+			want = append(want, again)
+			if k != 6 { // the second answer to a commit has the import at its end
+				want = append(want, full[k:]...)
+			}
 			eq(t, "requests", log, want)
 			if e.st.Published(tenant, src) != 1 {
 				t.Errorf("%d publications", e.st.Published(tenant, src))
