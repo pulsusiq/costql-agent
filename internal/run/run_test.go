@@ -274,13 +274,21 @@ func TestIdleAccount(t *testing.T) {
 		t.Fatal("no watermark")
 	}
 	watermark := *first
+	stays := func(now string) {
+		t.Helper()
+		if after := f.source("gcp-a").Watermark; after == nil || *after != watermark {
+			t.Errorf("%s: the watermark moved from %d", now, watermark)
+		}
+	}
 	for _, now := range []string{"2026-12-11T12:00", "2026-12-15T11:00"} {
 		f.at(now)
 		f.want(now, f.run("gcp-a"), run.OK, 0)
 		f.wantSent(now, 1)
+		stays(now)
 	}
 	f.at("2026-12-16T12:00")
 	got := f.run("gcp-a")
+	stays("the 16th")
 	f.want("the 16th", got, run.OK, 0)
 	if got.Published != 6 || got.ReportedTo != "2026-12-16" {
 		t.Errorf("the 16th: %+v", got)
@@ -289,9 +297,7 @@ func TestIdleAccount(t *testing.T) {
 	if creates := f.sent("gcp-a", 1); len(creates) != 6 || creates[0] != "2026-12-11 202612 [0 0 0] published" {
 		t.Errorf("sent %v", creates)
 	}
-	if after := f.source("gcp-a").Watermark; after == nil || *after != watermark {
-		t.Errorf("the watermark moved from %d", watermark)
-	}
+	stays("the 16th again")
 	before := len(f.export.Requests())
 	f.export.SetKnobs(gcptest.Knobs{Inject: []gcptest.Inject{{Status: 429, Body: gcptest.Refusal(429, "rateLimitExceeded", "")}}})
 	f.unchanged("429", func() { f.want("429", f.run("gcp-a"), run.Retryable, 2) })
@@ -400,7 +406,12 @@ func TestStops(t *testing.T) {
 	}
 	check := func(t *testing.T, f *fixture) {
 		t.Helper()
-		done, before := f.source("gcp-a").Done, len(f.export.Requests())
+		held, before := f.source("gcp-a"), len(f.export.Requests())
+		done := held.Done
+		// What is published is written down at once: the stop can fall between the two.
+		if published := f.pulsus.Published(tenant, "gcp-a"); held.Watermark == nil && published > len(done)+1 {
+			t.Errorf("%d publications, and done has %d", published, len(done))
+		}
 		f.want("the next run", f.run("gcp-a"), run.OK, 0)
 		f.wantSent("both runs", 0, want...)
 		if got := f.pulsus.Published(tenant, "gcp-a"); got != 6 {

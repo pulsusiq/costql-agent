@@ -45,6 +45,7 @@ func TestSends(t *testing.T) {
 		{"2026-11-01", "2026-11-01", "202611", true},
 		{"2026-11-01", "2026-10-20", "202611", true},
 		{"2026-11-01", "2026-10-31", "202610", false},
+		{"2026-11-01", "2026-09-15", "202610", false}, // a correction on a bill before the first
 		{"2026-11-02", "2026-10-20", "202611", true},  // a correction on the first bill
 		{"2026-11-02", "2026-11-01", "202611", true},  // the first bill's first day
 		{"2026-11-02", "2026-11-01", "202610", false}, // the older bill's
